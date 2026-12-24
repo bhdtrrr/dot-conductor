@@ -1,4 +1,4 @@
-"""Use isolated dummy Python processes and fakes only. No model or login required."""
+"""Offline tests for the single native Codex session and its process boundary."""
 import json
 import os
 from pathlib import Path
@@ -12,8 +12,8 @@ from unittest.mock import patch
 from conductor import orchestrator as o
 
 
-def plan(*tasks):
-    return json.dumps({"tasks": [{"title": name, "depends_on": deps} for name, deps in tasks]})
+def answer(**changes):
+    return json.dumps(dict(passed=True, result="已修订报告", review="逐项核实", rework=[]) | changes)
 
 
 class OrchestratorTests(unittest.TestCase):
@@ -22,10 +22,10 @@ class OrchestratorTests(unittest.TestCase):
         self.events = []
         self.cancel = threading.Event()
         self.enterContext(patch.dict(os.environ, {
-            "DOT_CODEX_MODEL": "test-model", "DOT_CODEX_EFFORT": "xhigh",
-            "DOT_WORKER_EFFORT": "medium", "DOT_REVIEWER": "codex"
+            "CODEX_HOME": self.workspace, "DOT_CODEX_MODEL": "test-model",
+            "DOT_CODEX_EFFORT": "high", "DOT_REVIEWER": "claude"
         }))
-        self.enterContext(patch.object(o.shutil, "which", side_effect=lambda exe: "/fake/" + exe))
+        self.enterContext(patch.object(o.shutil, "which", return_value="/fake/codex"))
 
     def emit(self, stage, text):
         self.events.append((stage, text))
@@ -33,96 +33,80 @@ class OrchestratorTests(unittest.TestCase):
     def live(self):
         return o.run_goal("目标数据", self.emit, self.cancel, mode="live", workspace=self.workspace)
 
-    def test_demo_only_simulates(self):
-        with patch.object(o, "_process", side_effect=AssertionError("unexpected CLI invocation")):
+    def test_demo_never_starts_cli(self):
+        with patch.object(o, "_process", side_effect=AssertionError):
             result = o.run_goal("演示", self.emit, self.cancel)
         self.assertIn("模拟", result)
         self.assertEqual({s for s, _ in self.events}, {"plan", "work", "review"})
 
-    def test_bound_dag_delivers_evidence_to_reviewer(self):
-        barrier = threading.Barrier(2)
-        started, done = [], []
+    def test_one_owner_can_finish_without_workers(self):
+        with patch.object(o, "_process", return_value=answer()) as cli:
+            self.assertEqual(self.live(), "已修订报告")
+        cli.assert_called_once()
+        argv, prompt, workspace, *_ = cli.call_args.args
+        self.assertEqual(workspace, self.workspace)
+        self.assertEqual(argv[:2], ["/fake/codex", "exec"])
+        self.assertIn("目标数据", prompt)
+        self.assertNotIn("目标数据", " ".join(argv))
+        self.assertEqual(argv[argv.index("--sandbox") + 1], "read-only")
+        self.assertEqual(argv[argv.index("--model") + 1], "test-model")
+        self.assertEqual(argv[argv.index("--effort") + 1], "high")
+        for flag in ("--subagents", "--json", "--ephemeral", "--ignore-user-config",
+                     "agents.max_depth=1", "agents.max_threads=2", "approval_policy=never"):
+            self.assertIn(flag, argv)
+        self.assertEqual([stage for stage, _ in self.events], ["plan", "review"])
 
-        def fake(argv, prompt, workspace, check):
-            self.assertEqual(workspace, self.workspace)
-            self.assertNotIn("目标数据", " ".join(argv))
-            self.assertEqual(argv[argv.index("--sandbox") + 1], "read-only")
-            self.assertEqual(argv[argv.index("--model") + 1], "test-model")
-            self.assertIn("--ephemeral", argv)
-            self.assertIn("--ignore-user-config", argv)
-            if "--output-schema" in argv:
-                path = Path(argv[argv.index("--output-schema") + 1])
-                schema = json.loads(path.read_text())
-                self.assertIn("model_reasoning_effort=xhigh", argv)
-                if "tasks" in schema["required"]:
-                    return plan(("first", []), ("second", []), ("combine", [1, 2]))
-                self.assertIn("proof-combine", prompt)
-                return '{"passed":true,"result":"ok"}'
-            self.assertIn("model_reasoning_effort=medium", argv)
-            task = json.loads(prompt[prompt.index("{"):])
-            name = task["task"]
-            started.append(name)
-            if name != "combine":
-                barrier.wait(timeout=3)  # Fails if independent jobs run sequentially.
-            else:
-                self.assertCountEqual(done, ["first", "second"])
-                self.assertEqual(task["prior"], {"1": "proof-first", "2": "proof-second"})
-            done.append(name)
-            return "proof-" + name
+    def test_rework_belongs_to_owner_no_python_retry_or_reviewer(self):
+        with patch.object(o, "_process", return_value=answer(rework=["补查入口", "修正引用"])) as cli:
+            self.live()
+        cli.assert_called_once()
+        self.assertEqual(self.events[1:], [("rework", "补查入口"), ("rework", "修正引用"),
+                                          ("review", "逐项核实")])
 
-        with patch.object(o, "_process", side_effect=fake):
-            self.assertEqual(self.live(), "ok")
-        self.assertEqual(started[-1], "combine")
-        self.assertEqual(self.events[-1][0], "review")
+    def test_permission_controls_sandbox_and_matching_instructions(self):
+        for permission, sandbox, search in (("workspace","workspace-write","disabled"),
+                                             ("full","danger-full-access","live")):
+            with self.subTest(permission=permission), patch.object(o, "_process", return_value=answer()) as cli:
+                o.run_goal("do work", self.emit, self.cancel, mode="live", workspace=self.workspace,
+                           permission=permission)
+                argv, prompt = cli.call_args.args[:2]
+                self.assertEqual(argv[argv.index("--sandbox")+1], sandbox)
+                self.assertEqual(argv[argv.index("--web-search")+1], search)
+                self.assertNotIn("只读当前仓库", prompt)
+                self.assertIn(o.ACCESS[permission], prompt)
+        for opts in (dict(permission="full", repo_only=True), dict(permission="--config")):
+            with self.assertRaises(RuntimeError):
+                o.run_goal("goal", self.emit, self.cancel, mode="live", workspace=self.workspace, **opts)
 
-    def test_reject_invalid_plans_before_delegation(self):
-        for raw in ["", "null", "{}", plan(), plan(*[("a", [])] * 5), plan((" ", [])),
-                    plan(("a", [2]), ("b", [1])), plan(("a", []), ("b", [True])),
-                    plan(("a", []), ("b", []), ("c", [1, 1])),
-                    '{"tasks":[{"title":"a","depends_on":[],"command":"x"}]}']:
-            with self.subTest(raw=raw), patch.object(o, "_process", return_value=raw) as fake:
+    def test_invalid_or_negative_verdict_never_succeeds(self):
+        for raw in ("", "null", "{}", "broken", answer(passed=False), answer(passed=1),
+                    answer(passed="true"), answer(result=" "), answer(review=None),
+                    answer(rework=[5]), answer(rework="无"), answer(command="oops")):
+            with self.subTest(raw=raw), patch.object(o, "_process", return_value=raw) as cli:
                 with self.assertRaises(RuntimeError):
                     self.live()
-                fake.assert_called_once()
+                cli.assert_called_once()
 
-    def test_review_cannot_silently_succeed(self):
-        os.environ["DOT_REVIEWER"] = "claude"
-        for verdict in ['{"passed":false,"result":"no evidence"}',
-                        '{"passed":"true","result":"ok"}', 'not JSON']:
-            with patch.object(o, "_process", side_effect=[plan(("one", [])), "proof", verdict]) as f:
-                with self.assertRaises(RuntimeError):
-                    self.live()
-                argv = f.call_args.args[0]
-                self.assertEqual(argv[0], "/fake/claude")
-                self.assertIn("--restricted", argv)
-                self.assertEqual(argv[argv.index("--tools") + 1], "")
-                self.assertIn("mcp__*", argv)
-                self.assertNotIn("--output-schema", argv)
-
-    def test_worker_failure_stops_sibling_and_skips_review(self):
-        ready = threading.Barrier(2)
-        stopped = threading.Event()
-
-        def fake(argv, prompt, workspace, check):
-            if "--output-schema" in argv:
-                return plan(("one", []), ("two", []))
-            ready.wait(timeout=2)
-            if '"one"' in prompt:
-                raise RuntimeError("worker failed")
-            try:
-                for _ in range(200):
-                    check()
-                    time.sleep(0.01)
-            except InterruptedError:
-                stopped.set()
-                raise
-
-        with patch.object(o, "_process", side_effect=fake):
-            with self.assertRaisesRegex(RuntimeError, "worker failed"):
-                self.live()
-        self.assertTrue(stopped.is_set())
-        self.assertFalse(self.cancel.is_set())
-        self.assertFalse(any(stage == "review" for stage, _ in self.events))
+    def test_native_events_do_not_expose_commands_worker_prompts_or_reasoning(self):
+        events = o._Events(self.emit)
+        for tag, attrs in [
+            ("reasoning", {"text": "secret"}),
+            ("command_execution", {"command": "secret", "aggregated_output": "secret"}),
+            ("agent_message", {"text": "secret", "phase": "final_answer"}),
+            ("agent_message", {"text": "核查入口", "phase": "commentary"}),
+            ("collab_tool_call", {"tool": "spawn_agent", "prompt": "secret", "status": "completed"}),
+            ("collab_tool_call", {"tool": "send_input", "prompt": "secret", "status": "completed"}),
+            ("collab_tool_call", {"tool": "wait", "agents_states": {"secret": "data"},
+                                  "status": "completed"}),
+        ]:
+            for kind in ("item.started", "item.completed"):
+                events.read(json.dumps({"type": kind, "item": {"type": tag, **attrs}}))
+        events.read('{"type":"turn.completed"}')
+        events.finish()
+        self.assertEqual((events.spawns, events.commands), (1, 1))
+        self.assertIn(("work", "核查入口"), self.events)
+        self.assertEqual(sum(s == "delegate" for s, _ in self.events), 3)
+        self.assertNotIn("secret", str(self.events))
 
     def test_cancel_and_invalid_workspace_before_launch(self):
         with patch.object(o, "_process") as f:
@@ -136,30 +120,56 @@ class OrchestratorTests(unittest.TestCase):
 
 class ProcessTests(unittest.TestCase):
     def invoke(self, program, check=lambda: None):
-        return o._process([sys.executable, "-I", "-c", program], "原始输入 ; $job", None, check)
+        return o._process([sys.executable, "-I", "-c", program], "原始输入 ; $job", None,
+                          check, lambda *_: None)
 
-    def test_subprocess_receives_stdin_but_no_tokens(self):
-        program = ("import sys,os; assert not {'DOT_BRIDGE_TOKEN','OPENAI_API_KEY'} & "
-                   "os.environ.keys(); sys.stdout.buffer.write(sys.stdin.buffer.read())")
+    def test_process_uses_stdin_final_file_and_isolated_environment(self):
+        program = """
+import sys, os, json, time
+from pathlib import Path
+assert not {'DOT_BRIDGE_TOKEN','OPENAI_API_KEY'} & os.environ.keys()
+assert sys.argv[-1] == '-'
+assert set(json.loads(Path(sys.argv[sys.argv.index('--output-schema')+1]).read_text())['required']) == {'passed','review','rework','result'}
+Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_bytes(sys.stdin.buffer.read())
+print('{"type":"turn.', end='', flush=True)
+time.sleep(0.2)
+print('completed"}', end='', flush=True)
+"""
         with patch.dict(os.environ, {"DOT_BRIDGE_TOKEN": "a", "OPENAI_API_KEY": "b"}):
-            self.assertEqual(self.invoke(program), "原始输入 ; $job")
+            self.assertEqual(self.invoke(program).decode(), "原始输入 ; $job")
 
     def test_failure_does_not_expose_logs(self):
         with self.assertRaises(RuntimeError) as caught:
             self.invoke("import sys;print('secret');sys.exit('secret')")
         self.assertNotIn("secret", str(caught.exception))
-        with self.assertRaises(RuntimeError):
-            self.invoke("print('x' * 60000)")
 
-    def test_interrupt_and_timeout_subprocess(self):
+    def test_incomplete_failed_or_oversized_output_is_rejected(self):
+        for program in ["pass", "print('{\"type\":\"turn.failed\"}')",
+                        "print('{\"type\":\"turn.completed\"}')",
+                        "import sys;open(sys.argv[-2],'w').write('x'*60000)"]:
+            with self.subTest(program=program), self.assertRaises(RuntimeError):
+                self.invoke(program)
+        with patch.object(o, "MAX_STREAM", 20), self.assertRaisesRegex(RuntimeError, "超出"):
+            self.invoke("print('x'*30)")
+
+    def test_interrupt_and_timeout_stop_silent_process(self):
         start = time.monotonic()
-
         def check():
             if time.monotonic() - start > 0.2:
                 raise InterruptedError
 
         with self.assertRaises(InterruptedError):
             self.invoke("import time; time.sleep(15)", check)
-        with patch.object(o, "CALL_TIMEOUT", 0.2), self.assertRaisesRegex(RuntimeError, "超时"):
-            self.invoke("import time; time.sleep(15)")
+        with patch.object(o, "GOAL_TIMEOUT", 0.2), patch.object(
+                o, "_command", return_value=[sys.executable, "-I", "-c", "import time;time.sleep(15)"]):
+            with self.assertRaisesRegex(RuntimeError, "超时"):
+                o.run_goal("test", lambda *_: None, threading.Event(),
+                           mode="live", workspace=str(Path.cwd()))
         self.assertLess(time.monotonic() - start, 12)
+
+    def test_nonzero_exit_overrides_completed_turn_and_valid_verdict(self):
+        program = ("import sys, pathlib; "
+                   f"pathlib.Path(sys.argv[-2]).write_text({answer()!r}, encoding='utf-8'); "
+                   "print('{\"type\":\"turn.completed\"}'); sys.exit(9)")
+        with self.assertRaisesRegex(RuntimeError, "退出码 9"):
+            self.invoke(program)

@@ -117,6 +117,17 @@ class DotBridgeTest(unittest.TestCase):
             self.bridge.read()
         self.assertEqual(self.srv.cursor, 0)
 
+    def test_mismatched_ack_cursor_keeps_the_first_event_pending(self):
+        batch = self.bridge.read()
+        self.srv.cursor = 7  # Simulate an unexpected competing consumer.
+        with self.assertRaisesRegex(BridgeError, "确认位置不匹配"):
+            self.bridge.ack(batch[0])
+        with self.assertRaisesRegex(BridgeError, "读取顺序"):
+            self.bridge.ack(batch[1])
+        self.srv.cursor = 0
+        self.bridge.ack(batch[0])
+        self.assertEqual(self.srv.cursor, 3)
+
     def test_reject_cleartext_remote_credentials_and_invalid_text(self):
         for url in ["http://example.org", "https://token@localhost", "https://localhost/?key=x"]:
             with self.assertRaises(BridgeError):

@@ -55,12 +55,14 @@ class BridgeEngineTest(unittest.TestCase):
         self.calls = []
         self.report = "验证报告" + "测" * 2100 + "不应分享的尾部"
 
-    def start(self, share=False, hold=None):
+    def start(self, share=None, hold=None, failure=False):
         def runner(goal, emit, cancel, **options):
             self.calls.append(goal)
             emit("review", "本地校验")
             if hold is not None and not hold.wait(5):
                 raise RuntimeError("worker was not released")
+            if failure:
+                raise RuntimeError("unverified output stays private")
             return self.report
 
         engine = Engine(
@@ -84,8 +86,8 @@ class BridgeEngineTest(unittest.TestCase):
         for seq in numbers:
             self.assertEqual(self.srv.acks.get(timeout=5), seq)
 
-    def test_chat_does_not_authorize_work_and_only_opted_in_report_is_shared(self):
-        engine = self.start(share=True)
+    def test_chat_does_not_authorize_work_and_report_requires_dot_reply(self):
+        engine = self.start()
         self.addCleanup(engine.close)
         key = engine.submit("检查并发", goal=True)
         goal, prompt = self.receive("goal", key)
@@ -102,16 +104,24 @@ class BridgeEngineTest(unittest.TestCase):
         self.deliver(("reply", goal, "共享服务必须串行"))
         report_id, payload = self.receive("report", key)
         self.assertIn("验证报告", payload)
+        self.assertIn("检查并发", payload)
+        self.assertIn("已截断", payload)
         self.assertNotIn("不应分享的尾部", payload)
-        self.deliver(("reply", report_id, "报告已收到"), ("reply", goal, "重复的回复"))
+        self.deliver(("progress", report_id, "准备汇报"), ("reply", goal, "重复的回复"))
         self.expect_ack(4, 5, 6)
+        self.assertEqual(engine.state()["tasks"][0]["status"], "reporting")
+        self.deliver(("reply", report_id, "报告已收到"), ("reply", report_id, "重复的汇报"))
+        self.expect_ack(7, 8)
         self.assertEqual(len(self.calls), 1)
         self.assertIn("检查并发", self.calls[0])
         self.assertIn("共享服务必须串行", self.calls[0])
         self.assertNotIn("这条回复只属于聊天", self.calls[0])
         state = engine.state()
+        self.assertEqual(state["tasks"][0]["status"], "done")
         self.assertEqual(state["tasks"][0]["result"], self.report)
         self.assertIn("报告已收到", [m["text"] for m in state["messages"]])
+        self.assertEqual([m["text"] for m in state["messages"] if m["kind"] == "report"], ["报告已收到"])
+        self.assertNotIn("重复的汇报", [m["text"] for m in state["messages"]])
 
     def wait_status(self, engine, expected):
         deadline = time.monotonic() + 5
@@ -120,9 +130,9 @@ class BridgeEngineTest(unittest.TestCase):
                 self.fail(f"task did not reach {expected}")
             time.sleep(0.01)
 
-    def test_chat_stays_responsive_during_execution_and_reports_are_private_by_default(self):
+    def test_chat_stays_responsive_and_private_mode_never_sends_reports(self):
         release = threading.Event()
-        engine = self.start(hold=release)
+        engine = self.start(share=False, hold=release)
         self.addCleanup(engine.close)
         self.addCleanup(release.set)
         goal, _ = self.receive("goal", engine.submit("后台分析", goal=True))
@@ -157,7 +167,7 @@ class BridgeEngineTest(unittest.TestCase):
         self.assertEqual(len(self.srv.sent), 2)
 
     def test_ack_lost_after_save_replays_without_reexecution_or_report(self):
-        engine = self.start()
+        engine = self.start(share=False)
         try:
             goal, _ = self.receive("goal", engine.submit("本地报告", goal=True))
             self.srv.reject_ack.set()
@@ -171,7 +181,7 @@ class BridgeEngineTest(unittest.TestCase):
             engine.close()
 
         self.srv.reject_ack.clear()
-        reopened = self.start()
+        reopened = self.start(share=False)
         self.addCleanup(reopened.close)
         self.expect_ack(1)
         state = reopened.state()
@@ -179,3 +189,93 @@ class BridgeEngineTest(unittest.TestCase):
         self.assertEqual([m["text"] for m in state["messages"]].count("已保存的背景"), 1)
         self.assertEqual(len(self.calls), 1)
         self.assertEqual(len(self.srv.sent), 1)
+
+    def test_unverified_result_not_forwarded_or_retried(self):
+        engine = self.start(failure=True)
+        self.addCleanup(engine.close)
+        key = engine.submit("检查失败", goal=True)
+        request, _ = self.receive("goal", key)
+        self.deliver(("reply", request, "无补充"))
+        notice, message = self.receive("failure", key)
+        self.assertNotIn("unverified output", message)
+        self.deliver(("reply", notice, "本次未完成"))
+        self.expect_ack(1, 2)
+        self.assertEqual(engine.state()["tasks"][0]["status"], "failed")
+        self.assertEqual(len(self.calls), 1)
+
+    def test_delivery_timeout_preserves_local_result_and_ignores_late_reply(self):
+        engine = self.start()
+        self.addCleanup(engine.close)
+        key = engine.submit("限时交付", goal=True)
+        request, _ = self.receive("goal", key)
+        self.deliver(("reply", request, "无补充"))
+        report, _ = self.receive("report", key)
+        self.deliver(("progress", report, "整理中"))
+        self.expect_ack(1, 2)
+        with engine.tx():
+            engine.db.execute("UPDATE pending SET sent=0 WHERE request=?", (report,))
+        engine._expire()
+        self.deliver(("reply", report, "已过期"))
+        self.expect_ack(3)
+        state = engine.state()
+        self.assertEqual(state["tasks"][0]["status"], "undelivered")
+        self.assertEqual(state["tasks"][0]["result"], self.report)
+        self.assertNotIn("已过期", [m["text"] for m in state["messages"]])
+        self.assertEqual(len(self.calls), 1)
+
+    def test_restart_only_resumes_confirmed_report_delivery(self):
+        engine = self.start()
+        try:
+            key = engine.submit("重启", goal=True)
+            request, _ = self.receive("goal", key)
+            self.deliver(("reply", request, "无补充"))
+            report, _ = self.receive("report", key)
+            self.deliver(("progress", report, "整理中"))
+            self.expect_ack(1, 2)
+            with engine.tx():
+                engine.db.execute("INSERT INTO tasks(id,status,result) VALUES ('lost','reporting','ok')")
+        finally:
+            engine.close()
+        reopened = self.start()
+        self.addCleanup(reopened.close)
+        self.deliver(("reply", report, "已交付"))
+        self.expect_ack(3)
+        tasks = {t["id"]: t for t in reopened.state()["tasks"]}
+        self.assertEqual(tasks[key]["status"], "done")
+        self.assertEqual(tasks["lost"]["status"], "undelivered")
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(len(self.srv.sent), 2)
+
+    def test_concurrent_reports_match_their_own_goal_out_of_order(self):
+        engine = self.start()
+        self.addCleanup(engine.close)
+        keys, reports = [], []
+        for text in ("问题甲", "问题乙"):
+            key = engine.submit(text, goal=True)
+            keys.append(key)
+            request, _ = self.receive("goal", key)
+            self.deliver(("reply", request, "无补充"))
+            report, prompt = self.receive("report", key)
+            self.assertIn(text, prompt)
+            reports.append(report)
+        self.deliver(("reply", reports[1], "乙的结论"), ("cancel", reports[0], ""))
+        self.expect_ack(1, 2, 3, 4)
+        tasks = {t["id"]: t for t in engine.state()["tasks"]}
+        self.assertEqual(tasks[keys[0]]["status"], "undelivered")
+        self.assertEqual(tasks[keys[1]]["status"], "done")
+        self.assertIn("乙的结论", tasks[keys[1]]["events"][-1]["text"])
+        self.assertEqual(len(self.calls), 2)
+
+    def test_blank_final_report_is_not_delivery(self):
+        engine = self.start()
+        self.addCleanup(engine.close)
+        key = engine.submit("空白回执", goal=True)
+        request, _ = self.receive("goal", key)
+        self.deliver(("reply", request, "无补充"))
+        report, _ = self.receive("report", key)
+        self.deliver(("reply", report, " \n\t"))
+        self.expect_ack(1, 2)
+        task = engine.state()["tasks"][0]
+        self.assertEqual(task["status"], "undelivered")
+        self.assertEqual(task["result"], self.report)
+        self.assertEqual(len(self.calls), 1)

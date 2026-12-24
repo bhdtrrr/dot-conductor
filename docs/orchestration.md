@@ -1,33 +1,48 @@
-# 只读编排
+# Codex 主 Agent
 
-默认的 `demo` 不需要登录。它同时模拟两个独立任务，等待两项完成后模拟汇总，不处理真实仓库。要观察真实模型，使用桌面端的 `live` 模式并指定已授权的本地 Git 仓库绝对路径。
+每项真实委派只启动一个临时的 `codex exec` 主会话。主 Agent 持有原始目标、可选的 Dot 背景、工具反馈和子代理回复。它可以独立读文件、并行运行命令、用原生子代理分配工作、调整分工和要求返工。任务如何拆分、何时复查、是否通过均由该会话决定。
 
-## 分工
+## 执行和验收
 
-1. 桌面端在用户明确委派后才启动编排，将用户目标和 dot 返回的背景分开传入。普通聊天不会触发执行。
-2. Codex CLI 通过 `exec --output-schema` 输出 1 至 4 个有序子任务。每项只能依赖排在它之前的任务，程序先校验整个计划，再并发执行最多两项。编号从 1 开始。
-3. 每个 Worker 以独立的 Codex 会话读取目标、当前任务和直接依赖的结果。依赖项失败时中止其余工作。
-4. 全部完成后，新的 Codex 会话或可选的 Claude Code 收到目标、任务清单和各项结果。只有返回有效的 JSON 且 `passed` 为布尔值 `true` 才交付。验收不通过会给出理由，不自动重跑。模型验收不能替代真实的测试或人工审查。
+常驻模式另有[经过专用授权的远程入口](online.md)。Dot 已提交完整目标时，客户端按本机面板选定的档位直接启动 Codex 主会话，省去背景往返。以下桌面委派流程仍可使用。
 
-该设计参考 [5dive goal](https://github.com/5dive-ai/5dive/blob/main/src/cmd_goal.sh) 的有界任务图和验收机制，不需要安装 5dive 或运行 Linux 服务。首版只做分析，不改文件、不提交代码，也不部署服务。
+1. 用户明确提交委派。`--local-codex` 直接执行。`--live` 先向 Dot 请求背景，仅匹配委派请求的最终回复能启动 Codex。未配置桥接或等待超时时不会改为直接执行。
+2. Python 通过标准输入传入目标。CLI 启用 `--subagents`，允许主 Agent 自行取舍。通过 `agents.max_depth=1` 和 `agents.max_threads=2` 限制原生子代理的层级和并发。允许零次派发，不规定任务数和执行顺序。
+3. 桌面读取 CLI 的 JSONL 事件。公开进度、原生分派和命令执行分别记录。多条命令可以来自一个 Agent。界面只统计 CLI 明确报告成功的子代理启动事件，不根据任务名称或文本猜测。命令正文、原始工具输出和内部推理不写入任务历史。
+4. 主 Agent 在本次会话内检查证据、按需补查或修订并作出最终判断。CLI 将结构化报告单独写入临时文件。Python 校验进程退出、会话结束、数据类型和大小，不评分、不安排新一轮执行、不调用独立验收者。
 
-## 在启动应用前配置
+| 返回字段 | 作用 |
+| --- | --- |
+| `passed` | 主 Agent 的验收结论。只有布尔值 true 允许交付 |
+| `result` | 通过时为交付稿，失败时为原因和未核实事项 |
+| `review` | 公开的验收记录 |
+| `rework` | 主 Agent 对实际修订及复核结果的简述，无返工时为空数组 |
 
-先完成 `codex login`。使用支持 `--ignore-user-config`、`--ephemeral` 和 `--output-schema` 的 [Codex CLI](https://learn.chatgpt.com/docs/non-interactive-mode)。可用 `codex exec --help` 检查版本支持。规划和验收阶段的推理档位由本机配置决定，dot 不能修改。
+返工记录来自主 Agent 的最终报告，时间表示收到报告的时刻。它们是模型自述，不保证每次错误都能被发现。对高要求结果仍需结合独立测试和人工核查。
+
+## Dot 汇报
+
+`--live` 默认向 Dot 发送委派编号、原目标和验收稿前 2000 个字符。超长内容标记为已截断。本机保存完整验收稿。使用 `--private-results` 可以保留背景请求并关闭结果回传，原 `--share-results` 仍受支持。使用 `--local-codex` 时没有 Dot 连接。
+
+- 交付请求与背景请求分别使用独立的请求编号。收到 HTTP 接收回执或进度消息后仍处于「等待 Dot 汇报」。
+- 收到匹配的非空最终回复后显示「已完成」，回复出现在对话及任务详情。程序验证请求关联，汇报质量取决于 Dot。
+- 交付失败、取消、空白回复或等待超时会显示「未收到汇报」。重启后只继续等待已经保存编号的交付，不重新调用模型或重复发送。背景和交付分别限时 180 秒。
+- 执行未通过时只向 Dot 发送失败状态和委派编号，不附上未验收的输出或原始错误。Dot 的汇报、推送和普通对话均不能触发新委派。
+
+## 配置和权限
+
+先执行 `codex login`。所用 CLI 需支持 `exec --subagents --json --output-schema --output-last-message --ephemeral --ignore-user-config --web-search disabled --effort medium`，可用 `codex exec --help` 检查。
 
 | 环境变量 | 默认值 | 用途 |
 | --- | --- | --- |
-| `DOT_CODEX_MODEL` | CLI 内置默认模型 | 全部 Codex 会话的模型 ID，使用账号有权访问的模型 |
-| `DOT_CODEX_EFFORT` | `xhigh` | 规划和 Codex 验收 |
-| `DOT_WORKER_EFFORT` | `medium` | Codex 子任务 |
-| `DOT_REVIEWER` | `codex` | 可选 `claude`，会将目标、dot 背景及全部分析结果交给 Claude |
-| `DOT_CLAUDE_MODEL` | CLI 默认模型 | 仅对 Claude 验收有效 |
+| `DOT_CODEX_MODEL` | CLI 默认模型 | 内置账号的初始模型 ID |
+| `DOT_CODEX_EFFORT` | 常驻为 `medium`，其他为 `xhigh` | 初始推理档位，可选 auto、low、medium、high、xhigh。auto 由 Codex CLI 采用模型默认值 |
 
-推理档位支持 `low`、`medium`、`high`、`xhigh`，实际可选项由模型决定。Claude 复核要求已登录的 [Claude Code](https://code.claude.com/docs/en/cli-reference) 2.1.248 或更新版本，使用 `--restricted` 并关闭工具，只评阅传入的材料。
+保存后以客户端的[模型与渠道](online.md#模型与渠道)为准。任务受理时固定配置，等待背景期间的切换、删除与取消开放只影响新委派。历史记录保留接单时的配置名、模型、推理强度及窗口设置。
 
-## 运行边界
+旧配置 `DOT_WORKER_EFFORT`、`DOT_REVIEWER` 和 `DOT_CLAUDE_MODEL` 不再生效。子代理由 Codex 原生工具管理。Python 不再单独启动 Worker 或 Claude。
 
-- 一项成功委派会发起 3 至 6 次 CLI 调用，按对应账号计费或消耗额度。单次限 10 分钟，整次编排限 30 分钟，每次回复限 48 KiB。取消会尝试终止本地进程树，已提交的请求可能仍会计费。
-- CLI 使用本机登录状态。子进程仅继承选定的系统环境和 CLI 配置目录变量，不转发应用令牌或模型 API 密钥。Codex 忽略用户配置文件，依赖自定义模型网关的设置不会自动生效。
-- 只读限制用于防止写入。对本机已登录的 CLI 而言，读取权限仍可能超过项目目录。仅在可信、不含敏感资料且允许交给相应供应商的工作环境中启用真实执行。只读模式也会将分析所需的上下文发送给模型服务。
-- 离线回归使用 `python -m unittest tests.test_orchestrator`。测试覆盖依赖、并发、失败、超时、取消、验收和子进程环境隔离，不访问外部模型。
+- 同时最多执行两项用户委派。每项主会话限时 30 分钟，CLI 事件流上限 16 MiB，最终结构化回复上限 48 KiB。一次 CLI 启动可能涉及多次模型调用。取消会尝试停止本地进程树，已提交的调用仍可能消耗额度。
+- CLI 使用本机登录状态，子进程仅继承选定的系统环境及配置目录变量。应用不会将桥接令牌或模型 API 密钥环境变量转发给 CLI。Windows 上仅保留 Codex 配置中已有的 `[windows].sandbox` 后端选择。
+- 新安装默认使用 `--sandbox read-only`。仓库开发使用 `workspace-write`，允许编辑和运行本地测试。这两档禁用网页搜索。桌面提交时，原生沙箱的读取范围可能包括仓库外文件。远程只读委派额外关闭通用命令并使用专用仓库工具。
+- 完全访问使用 `danger-full-access` 并开启网页搜索。Codex 可联网、读写仓库外文件并执行当前账号允许的命令。各档均采用 `approval_policy=never`，不会交互式申请提权。权限只在接单时读取，已接任务和同编号重试保留原档位。

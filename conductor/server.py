@@ -10,6 +10,7 @@ import threading
 
 _UI = Path(__file__).with_name("ui")
 _ASSETS = {"/": ("index.html", "text/html"), "/style.css": ("style.css", "text/css"),
+           "/profiles.js": ("profiles.js", "text/javascript"),
            "/app.js": ("app.js", "text/javascript"), "/icon.svg": ("icon.svg", "image/svg+xml")}
 
 
@@ -23,6 +24,11 @@ class DesktopServer(ThreadingHTTPServer):
         self.start_path = "/open/" + secrets.token_urlsafe(32)
         self.start_url = self.origin + self.start_path
         self.claim = threading.Lock()
+
+    def issue_entry(self):
+        with self.claim:
+            self.start_path = "/open/" + secrets.token_urlsafe(32)
+            self.start_url = self.origin + self.start_path
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -101,8 +107,20 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/api/cancel":
                 self.server.engine.cancel(payload.get("id"))
                 return self._reply(200, {"ok": True})
+            if self.path == "/api/delegation" and payload.get("action") in ("pause", "resume"):
+                self.server.engine.pause_delegation(payload["action"] == "pause")
+                return self._reply(200, {"ok": True})
+            if self.path == "/api/permissions":
+                self.server.engine.set_permission(payload.get("level"), previous=payload.get("previous"),
+                                                  confirm=payload.get("confirm") == "full")
+                return self._reply(200, {"ok": True})
+            if self.path == "/api/profiles":
+                result = self.server.engine.configure_profile(payload)
+                return self._reply(200, {"ok": True, "test": result})
             if self.path in ("/api/chat", "/api/goals"):
-                key = self.server.engine.submit(payload.get("text"), goal=self.path == "/api/goals")
+                key = self.server.engine.submit(payload.get("text"), goal=self.path == "/api/goals",
+                                                expected_permission=payload.get("permission", "read"),
+                                                expected_revision=payload.get("revision", "initial"))
                 return self._reply(202, {"id": key})
             self._reply(404, {"error": "未知请求"})
         except ValueError as exc:

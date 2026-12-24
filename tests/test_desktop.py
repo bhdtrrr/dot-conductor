@@ -43,7 +43,7 @@ class DesktopTests(unittest.TestCase):
 
     def test_window_entry_and_assets(self):
         self.assertEqual(self.call(self.path_once, cookie='')[0], 403)
-        for path in ('/', '/app.js', '/style.css', '/icon.svg'):
+        for path in ('/', '/app.js', '/profiles.js', '/style.css', '/icon.svg'):
             code, headers, data = self.call(path)
             self.assertEqual(code, 200)
             self.assertTrue(data)
@@ -70,6 +70,65 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(self.call('/api/cancel', result)[0], 200)
         self.assertEqual(self.call('/api/cancel', result)[0], 400)
         self.assertEqual(self.call('/api/state')[2]['tasks'][0]['status'], 'cancelled')
+
+    def test_profile_settings_are_local_and_stale_goals_are_rejected(self):
+        e = Engine(self.path.with_suffix(".local"), mode="codex", workspace=str(self.path.parent),
+                   runner=Mock(return_value="verified"))
+        self.srv.engine = e
+        self.addCleanup(e.close)
+        data = dict(action="save", revision="initial", provider="account", name="自选",
+                    model="test-model", effort="high", context="65536")
+        for headers in ({"cookie": ""}, {"Origin": "https://other.test"}, {"X-Conductor": "0"}):
+            self.assertEqual(self.call("/api/profiles", data, **headers)[0], 403)
+        self.assertEqual(self.call("/api/profiles", data)[0], 200)
+        catalog = self.call("/api/state")[2]["profiles"]
+        selected = catalog["items"][1]["id"]
+        self.assertEqual(self.call("/api/profiles", {"action":"select", "id":selected,
+                         "revision":catalog["revision"]})[0],200)
+        self.assertEqual(self.call("/api/goals", {"text":"old","revision":catalog["revision"]})[0],400)
+        current = self.call("/api/state")[2]["profiles"]
+        self.assertEqual(self.call("/api/goals", {"text":"new","revision":current["revision"]})[0],202)
+        e.pool.shutdown(wait=True)
+        self.assertEqual(e.runner.call_args.kwargs["profile"].id,selected)
+        self.assertEqual(self.call("/api/state")[2]["tasks"][0]["profile"]["context"],65536)
+
+    def test_local_probe_metrics_and_mode_validation(self):
+        from unittest.mock import patch
+        e = Engine(self.path.with_suffix(".local"), mode="codex", workspace=str(self.path.parent))
+        self.srv.engine = e
+        self.addCleanup(e.close)
+        data = dict(action="test", revision="initial", provider="account", name="本机", test_mode="full")
+        with patch("conductor.orchestrator._process") as process:
+            self.assertEqual(self.call("/api/profiles", data, cookie="")[0], 403)
+            self.assertEqual(self.call("/api/profiles", data | {"test_mode":"other"})[0], 400)
+            process.assert_not_called()
+        metrics = dict(mode="full", elapsed_ms=1800, usage=dict(input_tokens=200,output_tokens=12))
+        with patch("conductor.engine.probe_profile", return_value=metrics) as probe:
+            status, _, result = self.call("/api/profiles", data)
+            self.assertEqual(status, 200)
+            self.assertEqual(result, {"ok":True, "test":metrics})
+            self.assertEqual(probe.call_args.args[1], "full")
+
+    def test_permissions_require_authenticated_local_window_and_explicit_choice(self):
+        path = "/api/permissions"
+        data = dict(level="full", previous="read", confirm="full")
+        self.assertEqual(self.call(path, data)[0], 400)
+        e = Engine(self.path.with_suffix(".local"), mode="codex", workspace=str(self.path.parent),
+                   runner=Mock(return_value="verified"))
+        self.srv.engine = e
+        self.addCleanup(e.close)
+        for headers in ({"cookie": ""}, {"Origin": "https://other.test"}, {"X-Conductor": "0"}):
+            self.assertEqual(self.call(path, data, **headers)[0], 403)
+        for changes in ({"level": "other"}, {"previous":"workspace"}, {"confirm":""}):
+            self.assertEqual(self.call(path, data | changes)[0], 400)
+        self.assertEqual(self.call("/api/state")[2]["permission"], "read")
+        self.assertEqual(self.call(path, data)[0], 200)
+        self.assertEqual(self.call("/api/state")[2]["permission"], "full")
+        self.assertEqual(self.call("/api/goals", {"text": "stale", "permission": "read"})[0], 400)
+        self.assertEqual(self.call("/api/goals", {"text": "goal", "permission": "full"})[0], 202)
+        e.pool.shutdown(wait=True)
+        self.assertEqual(e.runner.call_args.kwargs["permission"], "full")
+        self.assertEqual(self.call(path, {"level":"read","previous":"full"})[0], 200)
 
     def test_demo_run_and_readback(self):
         self.call('/api/goals', {'text': '检查依赖'})

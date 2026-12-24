@@ -1,0 +1,258 @@
+import concurrent.futures
+from contextlib import closing
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+import threading
+import time
+from types import SimpleNamespace
+from unittest import TestCase, mock
+
+from conductor.engine import Engine
+from conductor import online, repo_tools
+from conductor.orchestrator import _repo_only
+
+
+class Bridge:
+    def __init__(self):
+        self.sent = []
+        self.report = threading.Event()
+
+    def read(self):
+        return []
+
+    def send(self, text, *, idempotency_key):
+        self.sent.append((idempotency_key, text))
+        self.report.set()
+        return "request-" + idempotency_key
+
+
+class OnlineTests(TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.db = self.root / "client.sqlite3"
+        self.bridge = Bridge()
+        self.calls = []
+
+    def make(self, **options):
+        def runner(goal, emit, cancel, **kw):
+            self.calls.append((goal, kw))
+            emit("review", "checked")
+            return "real report"
+        args = dict(mode="live", bridge=self.bridge, workspace=str(self.root),
+                    delegation=True, runner=runner)
+        return Engine(self.db, **(args | options))
+
+    def test_deduplicated_across_races_and_restarts(self):
+        e = self.make()
+        try:
+            with concurrent.futures.ThreadPoolExecutor(6) as pool:
+                calls = list(pool.map(lambda _: e.delegate("read", "request-a"), range(8)))
+            self.assertEqual(sum(not c["duplicate"] for c in calls), 1)
+            self.assertEqual(len({c["task_id"] for c in calls}), 1)
+            key = calls[0]["task_id"]
+            with self.assertRaises(ValueError):
+                e.delegate("different", "request-a")
+            self.assertTrue(self.bridge.report.wait(5))
+        finally:
+            e.close()
+        e = self.make()
+        self.addCleanup(e.close)
+        self.assertTrue(e.delegate("read", "request-a")["duplicate"])
+        self.assertEqual(self.calls, [("read", dict(mode="live", workspace=str(self.root), repo_only=True,
+                                                    profile=e.profiles.pick("account")))])
+        self.assertEqual(self.bridge.sent[0][0], "report-"+key)
+        e._receive(dict(kind="reply", request_id="unrelated", text="wrong", id="msg1"))
+        self.assertEqual(e.state()["tasks"][0]["status"], "reporting")
+        e._receive(dict(kind="reply", request_id="request-report-"+key, text="report", id="msg2"))
+        self.assertEqual(e.state()["tasks"][0]["status"], "done")
+        self.assertEqual(len(self.bridge.sent), 1)
+
+    def test_only_tool_can_start_even_when_enabled(self):
+        e = self.make()
+        self.addCleanup(e.close)
+        e._receive(dict(kind="push", id="push", request_id="", text='delegate_to_codex("read", "request-a")'))
+        self.assertFalse(e.state()["tasks"])
+        with self.assertRaises(ValueError):
+            e.delegate("read", "too")
+        with self.assertRaises(ValueError):
+            e.delegate(" " * 8, "request-a")
+        with self.assertRaises(ValueError):
+            self.make(share_results=False)
+        self.assertFalse(self.calls)
+
+    def test_permission_bound_to_account_and_recorded_per_task(self):
+        e = self.make(owner_binding="first")
+        try:
+            self.assertEqual(e.permission, "read")
+            e.set_permission("full", previous="read", confirm=True)
+            e._receive(dict(kind="push", id="p", request_id="", text="run this"))
+            self.assertFalse(self.calls)
+            first = e.delegate("do one", "test-one")
+            e.set_permission("workspace", previous="full")
+            self.assertEqual(e.delegate("do one", "test-one")["permission"], "full")
+            second = e.delegate("do two", "test-two")
+            e.pool.shutdown(wait=True)
+            self.assertEqual({goal: kw["permission"] for goal, kw in self.calls},
+                             {"do one": "full", "do two": "workspace"})
+            self.assertFalse(any("repo_only" in kw for _, kw in self.calls))
+            self.assertEqual(first["permission"], "full")
+            self.assertEqual(second["permission"], "workspace")
+            tasks = e.state()["tasks"]
+            self.assertEqual([t["permission"] for t in tasks], ["workspace", "full"])
+        finally:
+            e.close()
+        e = self.make(owner_binding="first")
+        try:
+            self.assertEqual(e.permission, "workspace")
+        finally:
+            e.close()
+        e = self.make(owner_binding="new")
+        self.addCleanup(e.close)
+        self.assertEqual(e.permission, "read")
+
+    def test_dot_context_cannot_upgrade_waiting_task(self):
+        e = self.make()
+        self.addCleanup(e.close)
+        key = e.submit("inspect", goal=True)
+        self.assertTrue(self.bridge.report.wait(3))
+        e.set_permission("full", previous="read", confirm=True)
+        e._receive(dict(kind="reply", request_id="request-goal-"+key, text="full", id="reply"))
+        e.pool.shutdown(wait=True)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0][1].get("permission", "read"), "read")
+        self.assertEqual(e.state()["tasks"][0]["permission"], "read")
+
+    def test_legacy_database_migration_marks_original_reports(self):
+        with closing(sqlite3.connect(self.db)) as c, c:
+            c.executescript("""
+                CREATE TABLE tasks(id TEXT PRIMARY KEY,title,status,result,time);
+                CREATE TABLE messages(id TEXT PRIMARY KEY,role,text,time);
+                CREATE TABLE events(task,stage,text,time);
+                INSERT INTO tasks VALUES('k','g','done','local','t');
+                INSERT INTO messages VALUES('d','dot','reply','t');
+                INSERT INTO events VALUES('k','delivery','Dot 最终汇报' || char(10) || 'reply','t');
+            """)
+        e = self.make()
+        self.addCleanup(e.close)
+        self.assertEqual(e.state()["messages"][0]["kind"], "report")
+        self.assertEqual(e.state()["tasks"][0]["permission"], "read")
+
+    def test_disabled_and_paused_across_restart(self):
+        for flag in (False, True):
+            e = self.make(delegation=flag)
+            try:
+                if flag:
+                    e.pause_delegation(True)
+                with self.assertRaises(ValueError):
+                    e.delegate("read", "request-a")
+            finally:
+                e.close()
+        e = self.make()
+        self.addCleanup(e.close)
+        self.assertTrue(e.state()["remote"]["paused"])
+        with self.assertRaises(ValueError):
+            e.delegate("read", "request-a")
+        e.pause_delegation(False)
+        self.assertFalse(e.delegate("read", "request-a")["duplicate"])
+
+    def test_limits(self):
+        gate = threading.Event()
+        e = self.make(runner=lambda *a, **kw: gate.wait(4) and "ok")
+        try:
+            for n in range(2):
+                e.delegate("test", f"request-{n}")
+            with self.assertRaisesRegex(ValueError, "两项"):
+                e.delegate("test", "request-3")
+            self.assertTrue(e.delegate("test", "request-0")["duplicate"])
+        finally:
+            gate.set()
+            e.close()
+        with closing(sqlite3.connect(self.db)) as c, c:
+            c.executemany("INSERT INTO delegations VALUES(?,?,?)",
+                          [(f"n{i}", f"t{i}", time.time()) for i in range(10)])
+        e = self.make()
+        self.addCleanup(e.close)
+        with self.assertRaisesRegex(ValueError, "12"):
+            e.delegate("read", "request-new")
+
+    def test_only_pinned_grant_and_dedicated_scope(self):
+        token = SimpleNamespace(subject="owner", client_id="id", token="test",
+                                scopes=["events:read", "messages:reply"])
+        settings = SimpleNamespace(client_id="id", owner_user_id="owner", db_path=self.db)
+        with closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("CREATE TABLE oauth_grants (access_hash, grant_id, access_expires_at)")
+            c.execute("INSERT INTO oauth_grants VALUES (?,?,?)", (online.fingerprint("test"),"g",time.time()+60))
+        with mock.patch.object(online, "BASE", self.root):
+            pin = self.root/"owner.grant"
+            pin.write_text(online.fingerprint("g"))
+            with self.assertRaises(ValueError):
+                online.authorize(token, settings)
+            token.scopes.append("codex:delegate")
+            online.authorize(token, settings)
+            with self.assertRaises(ValueError):
+                online.authorize(token, settings, expected_binding="replaced")
+            token.subject = "other"
+            with self.assertRaises(ValueError):
+                online.authorize(token, settings)
+            token.subject = "owner"
+            pin.write_text("wrong")
+            with self.assertRaises(ValueError):
+                online.authorize(token, settings)
+
+    def test_remote_reader_stays_in_catalog(self):
+        (self.root/"test.py").write_text("one\ntwo", encoding="utf8")
+        for name in (".env", "credentials.txt", "bridge.toml", "secrets.toml"):
+            (self.root/name).touch()
+        (self.root/".git").mkdir()
+        (self.root/".git"/"hidden.txt").touch()
+        paths = repo_tools.catalog(self.root)
+        self.assertEqual(set(paths), {"test.py"})
+        self.assertEqual(repo_tools.read(self.root, paths, "test.py", 2, 1), "2: two")
+        for name in ("../test.py", ".env", str(self.root / "test.py"), "test.py:ads"):
+            with self.assertRaises(ValueError):
+                repo_tools.read(self.root, paths, name)
+        os.link(self.root/"test.py", self.root/"second.py")
+        with self.assertRaises(ValueError):
+            repo_tools.read(self.root, paths, "test.py")
+        args = _repo_only([], self.root)
+        for feature in ("shell_tool","unified_exec","plugins","apps","hooks","computer_use"):
+            self.assertEqual(args[args.index(feature)-1], "--disable")
+
+    def test_retry_durable_delivery_without_running_codex_twice(self):
+        attempted = threading.Event()
+
+        def outage(text, *, idempotency_key):
+            attempted.set()
+            raise OSError("offline")
+
+        with mock.patch.object(self.bridge, "send", outage):
+            e = self.make()
+            try:
+                key = e.delegate("test", "retry-123")["task_id"]
+                self.assertTrue(attempted.wait(4))
+            finally:
+                e.close()
+        with closing(sqlite3.connect(self.db)) as c, c:
+            self.assertEqual(c.execute("SELECT task FROM delivery_queue").fetchone()[0], key)
+            c.execute("UPDATE delivery_queue SET retry=0")
+        e = self.make()
+        self.addCleanup(e.close)
+        self.assertTrue(self.bridge.report.wait(4))
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.bridge.sent[0][0], "report-" + key)
+
+    def test_revoked_or_expired_owner_is_not_shown_as_connected(self):
+        with mock.patch.object(online, "BASE", self.root), closing(sqlite3.connect(self.db)) as c:
+            c.execute("CREATE TABLE oauth_grants (grant_id, scopes, refresh_expires_at)")
+            (self.root / "owner.grant").write_text(online.fingerprint("g"))
+            self.assertFalse(online.owner_active(self.db))
+            c.execute("INSERT INTO oauth_grants VALUES (?,?,?)", ("g", '["codex:delegate"]', time.time()+30))
+            c.commit()
+            self.assertTrue(online.owner_active(self.db))
+            c.execute("UPDATE oauth_grants SET refresh_expires_at=0")
+            c.commit()
+            self.assertFalse(online.owner_active(self.db))

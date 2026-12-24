@@ -7,6 +7,7 @@
   <link rel="icon" href="/icon.svg">
   <link rel="stylesheet" href="/style.css">
   <script defer src="/app.js"></script>
+  <script defer src="/profiles.js"></script>
 </head>
 <body>
   <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -14,6 +15,7 @@
     <symbol id="i-flow" viewBox="0 0 24 24"><rect x="3.5" y="3" width="6" height="6" rx="1.5"/><rect x="14.5" y="15" width="6" height="6" rx="1.5"/><path d="M6.5 9v6a3 3 0 0 0 3 3h5m-1-12h6m-3-3 3 3-3 3"/></symbol>
     <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.6 9c.6-3 5-2.6 5 .3 0 2.2-2.6 2.2-2.6 4.1m0 3h.02" /></symbol>
     <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 2 3.8 5.5V11c0 5.4 4.4 9.3 8.2 11 3.8-1.7 8.2-5.6 8.2-11V5.5Z"/><path d="m8 12 2.5 2.5L16 9"/></symbol>
     <symbol id="i-layers" viewBox="0 0 24 24"><path d="m2 7.3 10-5 10 5-10 5-10-5Zm0 4.8L12 17l10-4.9M2 17l10 5 10-5"/></symbol>
     <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M12 20V4M5 11l7-7 7 7"/></symbol>
     <symbol id="i-inspect" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.5"/><path d="m16 16 5 5m-13-10 2 2 3.6-4"/></symbol>
@@ -24,7 +26,7 @@
     <button id="mobile-tasks" class="quiet" aria-expanded="false" aria-controls="tasks">
       <svg class="icon" aria-hidden="true"><use href="#i-layers"/></svg>任务<span id="active-count"></span>
     </button>
-    <div id="connection" role="status">正在连接</div>
+    <button id="connection" type="button" aria-live="polite" disabled>正在连接</button>
     <button id="help" class="quiet" aria-label="使用说明" title="使用说明">
       <svg class="icon" aria-hidden="true"><use href="#i-help"/></svg>
     </button>
@@ -32,7 +34,15 @@
   <div id="error" role="alert" hidden></div>
   <main>
     <section class="chat" aria-label="助手对话">
+      <div id="message-tools" hidden>
+        <div class="switch" role="group" aria-label="筛选消息">
+          <button type="button" id="all-messages" aria-pressed="true">本机记录</button>
+          <button type="button" id="dot-replies" aria-pressed="false">Dot 回复</button>
+        </div>
+        <small>仅同步委派和回传消息</small>
+      </div>
       <div id="timeline" tabindex="0">
+        <p id="no-replies" hidden>还没有收到 Dot 回传的回复。</p>
         <div class="welcome" id="welcome">
           <svg class="orbit" viewBox="0 0 138 100" aria-hidden="true">
             <defs>
@@ -56,7 +66,7 @@
             <circle cx="32" cy="76" r="3" fill="#aea9ff"/>
           </svg>
           <h2>今天想做点什么？</h2>
-          <p>先和 Dot 聊聊，或委派一项任务。任务进行时也能随时插话。</p>
+          <p id="intro">先和 Dot 聊聊，或委派一项任务。任务进行时也能随时插话。</p>
           <div class="examples">
             <button type="button" data-example="梳理当前项目的目录结构，说明程序入口、核心模块和关键依赖。">
               <svg class="icon" aria-hidden="true"><use href="#i-map"/></svg>
@@ -72,6 +82,17 @@
       </div>
       <div class="dock">
         <button id="latest" hidden>查看新消息 ↓</button>
+        <div id="access-bar" hidden>
+          <button id="profiles" type="button" aria-haspopup="dialog" title="模型与渠道">
+            <svg class="icon" aria-hidden="true"><use href="#i-layers"/></svg>
+            <span id="profile-label">模型</span>
+          </button>
+          <button id="permissions" type="button" aria-haspopup="dialog">
+            <svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg>
+            <span id="access-label"></span>
+          </button>
+          <p id="workspace"></p>
+        </div>
         <form id="composer">
           <textarea rows="2" id="prompt" maxlength="8000" aria-label="消息内容" placeholder="给 Dot 发消息…" autofocus></textarea>
           <div class="toolbar">
@@ -125,16 +146,108 @@
       </div>
     </aside>
   </main>
+  <dialog id="model-dialog" aria-labelledby="model-title">
+    <form method="dialog">
+      <h2 id="model-title">模型与渠道</h2>
+      <button type="submit" class="quiet" aria-label="关闭模型设置" autofocus><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+    </form>
+    <section id="model-list">
+      <p id="model-note"></p>
+      <div id="profile-list"></div>
+      <div class="list-actions">
+        <small id="exposure-count"></small>
+        <button type="button" id="add-profile" class="primary">＋ 添加配置</button>
+      </div>
+    </section>
+    <form id="model-form" autocomplete="off" hidden>
+      <div class="field-pair">
+        <label>配置名称<input id="model-name" placeholder="例如 开发主力" maxlength="48" required></label>
+        <label>模型渠道<select id="provider"><option value="relay">自定义 API</option><option value="account">当前 ChatGPT 账号</option></select></label>
+      </div>
+      <div id="relay-fields">
+        <label>Base URL<input type="url" id="base-url" placeholder="https://api.example.com/v1" maxlength="1024" spellcheck="false"></label>
+        <label>API Key<input type="password" id="api-key" autocomplete="new-password" maxlength="4096" spellcheck="false"></label>
+        <small>仅支持 Responses API。Key 由 Windows 加密保存，任务内容会发给所选服务商。</small>
+      </div>
+      <label>模型 ID<input id="model-id" maxlength="128" spellcheck="false"></label>
+      <div class="field-pair">
+        <label>推理强度<select id="model-effort"><option value="auto">跟随模型默认</option><option>low</option><option>medium</option><option>high</option><option>xhigh</option></select></label>
+        <label>上下文窗口（tokens）<input id="model-context" type="number" min="1" max="2147483647" placeholder="自动，跟随模型"></label>
+      </div>
+      <label id="expose-row"><input id="model-expose" type="checkbox">向 Dot 开放此配置</label>
+      <section id="probe-panel" aria-label="Codex CLI 测试">
+        <div class="probe-controls">
+          <b>Codex CLI</b>
+          <button type="button" id="test-profile">快速测试</button>
+          <button type="button" id="test-full">完整测试</button>
+        </div>
+        <small id="probe-note">快速测试验证回复，完整测试还会读取临时验证码并核对验收报告。测试会消耗额度，不发送项目内容。</small>
+        <p id="probe-result" role="status" hidden></p>
+      </section>
+      <div class="actions">
+        <button type="button" id="back-profiles">取消</button>
+        <button type="submit" id="save-profile" class="primary">保存配置</button>
+      </div>
+    </form>
+    <div id="delete-profile" hidden>
+      <p id="delete-note"></p>
+      <div class="actions">
+        <button type="button" id="keep-profile">取消</button>
+        <button type="button" id="confirm-delete">删除配置</button>
+      </div>
+    </div>
+    <p id="profile-message" role="status" hidden></p>
+  </dialog>
+  <dialog id="remote" aria-labelledby="remote-title">
+    <form method="dialog">
+      <h2 id="remote-title">连接与委派</h2>
+      <button class="quiet" aria-label="关闭" autofocus><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+    </form>
+    <dl>
+      <dt>远程委派</dt><dd id="remote-status"></dd>
+      <dt>本机接单上限</dt><dd>每小时 12 项</dd>
+      <dt>订阅到期时间</dt><dd id="remote-expiry"></dd>
+    </dl>
+    <p>本机记录包含在这里发送的消息、Dot 提交的任务及回传的回复。官方私聊中的其他消息不会同步。</p>
+    <p id="remote-error" role="alert" hidden></p>
+    <div class="actions"><button type="button" id="pause-remote"></button></div>
+  </dialog>
+  <dialog id="access" aria-labelledby="access-title">
+    <h2 id="access-title">Codex 执行权限</h2>
+    <p id="access-scope"></p>
+    <div id="levels" role="radiogroup" aria-label="权限档位">
+      <label><input type="radio" name="level" value="read">
+        <span><b>只读</b><small>查看项目和分析代码，不修改文件。</small></span>
+      </label>
+      <label><input type="radio" name="level" value="workspace">
+        <span><b>仓库开发</b><small>可在工作区编辑、执行本地命令和测试。关闭网络访问。</small></span>
+      </label>
+      <label><input type="radio" name="level" value="full">
+        <span><b>完全访问</b><small>可联网、运行命令、读写仓库外文件。使用当前系统账号权限。</small></span>
+      </label>
+    </div>
+    <label id="risk" hidden><input type="checkbox" id="confirm-full">
+      <span>我了解可能误删文件或泄露数据，允许后续委派无需逐条确认就使用完全访问。</span>
+    </label>
+    <p class="footnote">设置重启后保留。已接任务沿用接单时的权限，可在后台任务中取消。</p>
+    <p id="access-error" role="alert" hidden></p>
+    <div class="actions">
+      <button type="button" id="dismiss-access">取消</button>
+      <button type="button" id="save-access">保存权限</button>
+    </div>
+  </dialog>
   <dialog id="guide" aria-labelledby="guide-title">
     <form method="dialog">
       <h2 id="guide-title">使用说明</h2>
       <button class="quiet" aria-label="关闭说明" autofocus><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
     </form>
     <p id="guide-mode"></p>
-    <h3>对话</h3>
-    <p>输入问题后按 Enter 发送。等待回复时可以继续提问，按 Shift + Enter 换行。</p>
+    <div id="guide-chat">
+      <h3>对话</h3>
+      <p>输入问题后按 Enter 发送，按 Shift + Enter 换行。「Dot 回复」仅显示通过桥接回传的内容，不同步官方私聊全文。</p>
+    </div>
     <h3>委派</h3>
-    <p>在输入框里明确提出任务。请写明目标、约束和验收标准。委派后可继续对话，展开任务可查看进度、结果或取消。</p>
+    <p>在输入框里明确提出任务。请写明目标、约束和验收标准。展开任务可查看进度、结果或取消。</p>
     <h3>示例</h3>
     <p>点击示例会把任务填入输入框，确认内容后再发送。</p>
   </dialog>
