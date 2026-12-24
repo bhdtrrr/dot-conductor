@@ -11,6 +11,11 @@ import threading
 _UI = Path(__file__).with_name("ui")
 _ASSETS = {"/": ("index.html", "text/html"), "/style.css": ("style.css", "text/css"),
            "/profiles.js": ("profiles.js", "text/javascript"),
+           "/history.js": ("history.js", "text/javascript"),
+           "/display.js": ("display.js", "text/javascript"),
+           "/appearance.js": ("appearance.js", "text/javascript"),
+           "/appearance.css": ("appearance.css", "text/css"),
+           "/motion.css": ("motion.css", "text/css"),
            "/app.js": ("app.js", "text/javascript"), "/icon.svg": ("icon.svg", "image/svg+xml")}
 
 
@@ -48,7 +53,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Content-Security-Policy", "default-src 'none'; connect-src 'self'; "
-                         "style-src 'self'; script-src 'self'; img-src 'self'; "
+                         "style-src 'self'; script-src 'self'; img-src 'self' data: blob:; "
                          "frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
         for name, value in headers:
             self.send_header(name, value)
@@ -82,7 +87,8 @@ class Handler(BaseHTTPRequestHandler):
             filename, mime = _ASSETS[self.path]
             return self._reply(200, (_UI / filename).read_bytes(), mime)
         if self.path == "/api/state" and self.headers.get("X-Conductor") == "1":
-            return self._reply(200, self.server.engine.state())
+            return self._reply(200, self.server.engine.state(
+                appearance_revision=self.headers.get("X-Appearance-Revision")))
         self._reply(404, {"error": "未知请求"})
 
     def do_POST(self):
@@ -92,7 +98,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._reply(415, {"error": "仅支持 JSON"})
         try:
             n = int(self.headers.get("Content-Length", "0"))
-            if not 0 < n <= 100000 or self.headers.get("Transfer-Encoding"):
+            max_size = 160_000 if self.path == "/api/appearance" else 100_000
+            if not 0 < n <= max_size or self.headers.get("Transfer-Encoding"):
                 raise ValueError
             payload = json.loads(self.rfile.read(n).decode("utf-8"))
             if not isinstance(payload, dict):
@@ -114,11 +121,27 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.engine.set_permission(payload.get("level"), previous=payload.get("previous"),
                                                   confirm=payload.get("confirm") == "full")
                 return self._reply(200, {"ok": True})
+            if self.path == "/api/display":
+                self.server.engine.set_display(payload)
+                return self._reply(200, {"ok": True})
+            if self.path == "/api/appearance":
+                self.server.engine.set_appearance(payload)
+                return self._reply(200, {"ok": True})
             if self.path == "/api/profiles":
                 result = self.server.engine.configure_profile(payload)
                 return self._reply(200, {"ok": True, "test": result})
+            if self.path == "/api/history":
+                return self._reply(200, self.server.engine.history(payload))
+            if self.path == "/api/messages":
+                return self._reply(200, self.server.engine.message_page(payload.get("before", "")))
+            if self.path == "/api/ask":
+                key = self.server.engine.ask(payload.get("text"), session_id=payload.get("session_id", ""),
+                                             expected_permission=payload.get("permission"),
+                                             expected_revision=payload.get("revision"))
+                return self._reply(202, {"id": key})
             if self.path in ("/api/chat", "/api/goals"):
                 key = self.server.engine.submit(payload.get("text"), goal=self.path == "/api/goals",
+                                                session_id=payload.get("session_id", ""),
                                                 expected_permission=payload.get("permission", "read"),
                                                 expected_revision=payload.get("revision", "initial"))
                 return self._reply(202, {"id": key})

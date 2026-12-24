@@ -65,6 +65,7 @@ class Profile:
     exposed: bool = False
     url: str = ""
     sealed: str = field(default="", repr=False)
+    memory: bool = False
 
     def key(self):
         if self.provider != "relay" or not self.sealed:
@@ -76,7 +77,8 @@ class Profile:
 
     def local(self):
         return dict(self.public(), provider=self.provider, effort=self.effort,
-                    context=self.context, exposed=self.exposed, url=self.url, has_key=bool(self.sealed))
+                    context=self.context, exposed=self.exposed, url=self.url, has_key=bool(self.sealed),
+                    memory=self.memory)
 
     @classmethod
     def parse(cls, data, old=None):
@@ -111,7 +113,13 @@ class Profile:
                 sealed = old.sealed
             else:
                 raise ValueError("新增自定义 API 或更改地址时需要填写 API Key。")
-        return cls(uid, name, provider, model, effort, int(size) if size else None, exposed, url, sealed)
+        if "memory" in data and data["memory"] not in ("0", "1"):
+            raise ValueError("请选择是否共享本机 Codex 记忆。")
+        # Never carry the previous endpoint's consent across a URL change.
+        keep_memory = bool(old and old.memory and old.url == url)
+        memory = data["memory"] == "1" if "memory" in data else keep_memory
+        return cls(uid, name, provider, model, effort, int(size) if size else None,
+                   exposed, url, sealed, memory)
 
 
 class Catalog:

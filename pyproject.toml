@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "dot-conductor"
 version = "0.1.0"
-description = "A desktop inbox and read-only orchestration workbench for your dot"
+description = "A Windows desktop client connecting Dot to local Codex tasks, sessions and reports"
 requires-python = ">=3.11"
 dependencies = []
 
@@ -19,4 +19,4 @@ dot-conductor = "conductor.__main__:main"
 packages = ["conductor", "conductor.ui"]
 
 [tool.setuptools.package-data]
-"conductor.ui" = ["*.html", "*.css", "*.js", "*.svg"]
+"conductor.ui" = ["*.html", "*.css", "*.js", "*.svg", "*.ico"]

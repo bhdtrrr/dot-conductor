@@ -1,12 +1,15 @@
 """Exercise the desktop HTTP contract without a GUI, accounts or external traffic."""
 from http.client import HTTPConnection
 from pathlib import Path
+import base64
 import json
+import struct
 import tempfile
 import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
+import zlib
 
 from conductor.engine import Engine
 from conductor.server import DesktopServer
@@ -43,7 +46,8 @@ class DesktopTests(unittest.TestCase):
 
     def test_window_entry_and_assets(self):
         self.assertEqual(self.call(self.path_once, cookie='')[0], 403)
-        for path in ('/', '/app.js', '/profiles.js', '/style.css', '/icon.svg'):
+        for path in ('/', '/app.js', '/display.js', '/profiles.js', '/history.js', '/style.css', '/icon.svg',
+                     '/appearance.js', '/appearance.css', '/motion.css'):
             code, headers, data = self.call(path)
             self.assertEqual(code, 200)
             self.assertTrue(data)
@@ -55,10 +59,112 @@ class DesktopTests(unittest.TestCase):
         for params in [{'cookie': ''}, {'Host': 'other.test'}, {'Origin': 'https://other.test'},
                        {'X-Conductor': '0'}]:
             self.assertEqual(self.call('/api/goals', {'text': 'unwanted'}, **params)[0], 403)
+            self.assertEqual(self.call('/api/history', {'action': 'list'}, **params)[0], 403)
+            self.assertEqual(self.call('/api/messages', {'before': 'id'}, **params)[0], 403)
+            self.assertEqual(self.call('/api/display', {'scale':'125', 'width':'440', 'height':'90'}, **params)[0], 403)
+            self.assertEqual(self.call('/api/appearance', {'theme':'cute', 'avatar':''}, **params)[0], 403)
+        self.assertEqual(self.call('/api/history', {'action': 'list'})[0], 400)
         for bad in ([], {}, {'text': ' '}, {'text': 'x'*8001}, {'text': None}, {'text': '\ud800'}):
             self.assertEqual(self.call('/api/chat', bad)[0], 400)
         self.assertFalse(self.engine.state()['tasks'])
         self.assertFalse(self.engine.state()['messages'])
+
+    def test_appearance_persists_without_polling_the_whole_image(self):
+        def chunk(name, content):
+            return struct.pack(">I", len(content)) + name + content + struct.pack(">I", zlib.crc32(name + content))
+        png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 128, 128, 8, 6, 0, 0, 0))
+               + chunk(b"IDAT", zlib.compress(bytes(128 * 513))) + chunk(b"IEND", b""))
+        image = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+        old = self.call("/api/state")[2]
+        self.assertEqual(old["appearance"], dict(theme="fresh", avatar=""))
+        settings = dict(theme="cute", avatar=image)
+        self.assertEqual(self.call("/api/appearance", settings)[0], 200)
+
+        def poll(state):
+            return self.call("/api/state", **{"X-Appearance-Revision":state["appearance_revision"]})[2]
+        updated = poll(old)
+        self.assertEqual(updated["appearance"], settings)
+        self.assertIsNone(poll(updated)["appearance"])
+        self.assertEqual(updated["display"], old["display"])
+        self.assertFalse(updated["messages"])
+        again = Engine(self.path)
+        try:
+            self.assertEqual(again.state()["appearance"], settings)
+        finally:
+            again.close()
+        self.assertEqual(self.call("/api/appearance", old["appearance"])[0], 200)
+        self.assertEqual(poll(updated)["appearance"], old["appearance"])
+
+    def test_appearance_rejects_external_and_invalid_images(self):
+        values = dict(theme="fresh", avatar="")
+        for avatar in ("https://example.com/avatar.png", "file:///a.png", "data:image/svg+xml;base64,abc",
+                       "data:image/png;base64,broken", "data:image/png;base64,aGVsbG8=", "A"*160000):
+            self.assertEqual(self.call("/api/appearance", values | {"avatar": avatar})[0], 400)
+        for data in ({"theme": "cute"}, values | {"theme": "unknown"}, values | {"permission": "full"}):
+            self.assertEqual(self.call("/api/appearance", data)[0], 400)
+        self.assertEqual(self.call("/api/state")[2]["appearance"], values)
+
+    def test_display_preferences_persist_separately_from_task_state(self):
+        defaults = dict(scale=100, width=0, height=100)
+        self.assertEqual(self.call('/api/state')[2]['display'], defaults)
+        values = dict(scale=125, width=489, height=80)
+        self.assertEqual(self.call('/api/display', {k:str(v) for k,v in values.items()})[0], 200)
+        again = Engine(self.path)
+        try:
+            self.assertEqual(again.state()['display'], values)
+            self.assertEqual(again.state()['permission'], 'read')
+            self.assertFalse(again.state()['tasks'])
+        finally:
+            again.close()
+        self.assertEqual(self.call('/api/display', {k:str(v) for k,v in defaults.items()})[0], 200)
+        self.assertEqual(self.call('/api/state')[2]['display'], defaults)
+
+    def test_display_rejects_bad_ranges_and_other_settings(self):
+        values = dict(scale='100', width='0', height='100')
+        for invalid in [dict(scale='79'), dict(scale='155'), dict(scale='101'), dict(width='279'),
+                        dict(width='1201'), dict(height='101'), dict(height='0'), dict(height='abc'),
+                        dict(permission='full')]:
+            self.assertEqual(self.call('/api/display', values | invalid)[0], 400)
+        self.assertEqual(self.call('/api/state')[2]['display'], dict(scale=100, width=0, height=100))
+
+    def test_message_history_keeps_all_roles_and_stable_pages(self):
+        with self.engine.tx():
+            for n in range(605):
+                self.engine._msg(("user", "system", "dot")[n % 3], str(n))
+        latest = self.call("/api/state")[2]
+        self.assertEqual(len(latest["messages"]), 300)
+        self.assertTrue(latest["has_older"])
+        with self.engine.tx():
+            self.engine._msg("dot", "new arrival", "report")
+        def earlier(page):
+            return self.call("/api/messages", {"before": page["messages"][0]["id"]})[2]
+        middle = earlier(latest)
+        oldest = earlier(middle)
+        self.assertTrue(middle["has_older"])
+        self.assertFalse(oldest["has_older"])
+        history = oldest["messages"] + middle["messages"] + latest["messages"]
+        self.assertEqual([item["text"] for item in history], [str(n) for n in range(605)])
+        self.assertEqual({item["role"] for item in history}, {"user", "dot", "system"})
+        self.assertEqual(self.call("/api/messages", {})[0], 400)
+
+    def test_authenticated_unified_composer(self):
+        from tests.test_online import Bridge
+        data = dict(text="one message", permission="read", revision="initial")
+        self.assertEqual(self.call("/api/ask", data)[0], 400)
+        e = Engine(self.path.with_suffix(".live"), mode="live", workspace=str(self.path.parent),
+                   bridge=Bridge(), delegation=True, runner=Mock(return_value="verified"))
+        self.srv.engine = e
+        self.addCleanup(e.close)
+        self.assertEqual(self.call("/api/ask", data, cookie="")[0], 403)
+        self.assertEqual(self.call("/api/ask", data | {"revision": "old"})[0], 400)
+        self.assertEqual(self.call("/api/ask", data | {"permission": "full"})[0], 400)
+        status, _, result = self.call("/api/ask", data)
+        self.assertEqual(status, 202)
+        state = self.call("/api/state")[2]
+        self.assertIn(result["id"], state["remote"]["waiting"])
+        self.assertFalse(state["tasks"])
+        self.assertEqual(self.call("/api/cancel", result)[0], 200)
+        self.assertFalse(self.call("/api/state")[2]["remote"]["waiting"])
 
     def test_demo_cancel_and_chat(self):
         code, _, result = self.call('/api/goals', {'text': '检查资源冲突'})

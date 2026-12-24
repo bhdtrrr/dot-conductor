@@ -1,9 +1,13 @@
 """Exercise desktop profile checks without contacting a model provider."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
+from contextlib import closing
 from pathlib import Path
 import re
 import shutil
+import sqlite3
+import tempfile
 import threading
 from unittest import TestCase, mock, skipUnless
 
@@ -126,6 +130,42 @@ class Endpoint(BaseHTTPRequestHandler):
 
 @skipUnless(shutil.which("codex"), "optional local Codex CLI")
 class LoopbackProbeTests(TestCase):
+    def test_shared_native_store_injects_summary_and_registers_thread(self):
+        # Never touch the user's home or provider. Verify a real CLI with synthetic state.
+        with tempfile.TemporaryDirectory() as root, ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as server:
+            home, work = Path(root, "home"), Path(root, "work")
+            work.mkdir()
+            store = home / "memories_v2"
+            store.mkdir(parents=True)
+            marker = "TEMP-MEMORY-ONLY-92460"
+            (store / "memory_summary.md").write_text(marker, encoding="utf8")
+            (home / "auth.json").write_text('{"OPENAI_API_KEY":"other-test-login"}', encoding="utf8")
+            server.requests, server.full = [], False
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                p = Profile("t", "test", "relay", "lab/model-a", "auto", memory=True,
+                            url=f"http://127.0.0.1:{server.server_port}/v1", sealed="dummy")
+                with mock.patch.dict(os.environ, CODEX_HOME=str(home)), mock.patch.object(
+                        Profile, "key", return_value="fake-local-only"):
+                    args = o._command(p.effort, profile=p) + ["--skip-git-repo-check"]
+                    raw = o._process(args, "Reply only with OK.", work, lambda:None, lambda *_:None,
+                                     profile=p, structured=False)
+                    self.assertEqual(raw.strip(), b"OK")
+                    self.assertTrue(any(marker in str(req) and "Reply only with OK." in str(req)
+                                        for _, _, req in server.requests))
+                    self.assertTrue(all(auth == "Bearer fake-local-only" and req["model"] == p.model
+                                        for _, auth, req in server.requests))
+                    self.assertNotIn("other-test-login", str(server.requests))
+                    server.requests.clear()
+                    o.probe_profile(p, "quick", threading.Event())
+                    self.assertNotIn(marker, str(server.requests))
+                state = next(home.glob("state_*.sqlite"))
+                with closing(sqlite3.connect(state.as_uri() + "?mode=ro", uri=True)) as db:
+                    rows = db.execute("select model_provider, memory_mode from threads where source='exec'").fetchall()
+                    self.assertEqual(rows, [("conductor_relay", "enabled")])
+            finally:
+                server.shutdown()
+
     def test_cli_to_loopback_without_credentials(self):
         with ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as server:
             server.requests = []

@@ -1,0 +1,106 @@
+/* Waiting lives on the speaker's side. It is transient, never part of history. */
+.dot-pending {
+  display: flex;
+  align-items: center;
+  align-self: stretch;
+  gap: 10px;
+  margin: 15px 0 0;
+  min-width: 0;
+}
+#report-pending {
+  margin: 0;
+  padding-bottom: 22px;
+}
+.dot-pending .dot-avatar {
+  width: 34px;
+  height: 34px;
+  flex: none;
+  object-fit: cover;
+  border-radius: 38%;
+  box-shadow: 0 3px 9px color-mix(in srgb, var(--accent) 15%, transparent);
+}
+.typing-bubble {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 17px;
+  border: 1px solid color-mix(in srgb, var(--accent) 13%, var(--surface));
+  border-radius: 9px 21px 21px 21px;
+  background: linear-gradient(110deg, var(--accent-soft), var(--pop-soft));
+  color: var(--ink);
+  font-size: .84rem;
+  font-weight: 600;
+  line-height: 1.5;
+}
+.typing-dots { display: inline-flex; align-items: center; gap: 5px; height: 16px; }
+.typing-dots i {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.typing-dots i:nth-child(2) {
+  background: color-mix(in srgb, var(--pop-ink) 44%, var(--pop));
+  animation-delay: .14s;
+}
+.typing-dots i:nth-child(3) {
+  background: var(--accent);
+  animation-delay: .28s;
+}
+.stop-wait {
+  color: var(--muted);
+  font-size: .77rem;
+  font-weight: 500;
+  white-space: nowrap;
+  padding: 7px 10px;
+  border-radius: 16px;
+}
+.stop-wait:hover { background: var(--accent-soft); color: var(--accent); }
+@media (max-width: 930px) {
+  .typing-bubble { gap: 8px; padding: 9px 12px; }
+  .dot-pending { gap: 7px; }
+  .stop-wait { padding-inline: 5px; }
+}
+
+/* Keep long reports readable. Pop individual bubbles, never the whole timeline. */
+@media (prefers-reduced-motion: no-preference) {
+  .typing-dots i { animation-name: dot-beat; animation-duration: 1.24s; animation-iteration-count: infinite; }
+  .dot-pending, .message.dot.arriving > .bubble-name {
+    transform-origin: left center;
+    animation: dot-appear .34s ease-out both;
+  }
+  .message.arriving.user > p, .message.arriving.dot > p {
+    transform-origin: top left;
+    animation: message-pop .44s cubic-bezier(.22,.7,.35,1) both;
+  }
+  .message.arriving.user > p { transform-origin: bottom right; }
+  .message.arriving.dot > p { animation-delay: .06s; }
+  .message.arriving.user > time, .message.arriving.system {
+    animation: dot-appear .32s .08s ease-out both;
+  }
+  .message.arriving.dot .dot-avatar {
+    animation: avatar-hop .48s ease-out both;
+  }
+}
+@keyframes dot-beat {
+  0%, 55%, 100% { transform: translateY(1px) scale(1); }
+  10% { transform: translateY(2px) scale(1.14,.8); }
+  26% { transform: translateY(-5px) scale(.96,1.12); }
+  42% { transform: translateY(1px) scale(1.08,.9); }
+}
+@keyframes message-pop {
+  0% { opacity: 0; transform: translateY(10px) scale(.93); }
+  50% { opacity: 1; transform: translateY(-2px) scale(1.012); }
+  77% { transform: translateY(1px) scale(.997); }
+  100% { opacity: 1; transform: none; }
+}
+@keyframes dot-appear {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes avatar-hop {
+  0% { transform: scale(.72) rotate(-9deg); }
+  50% { transform: scale(1.08) rotate(4deg); }
+  79% { transform: scale(.98) rotate(-1deg); }
+  100% { transform: none; }
+}

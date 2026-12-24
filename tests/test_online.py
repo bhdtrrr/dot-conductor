@@ -62,6 +62,7 @@ class OnlineTests(TestCase):
         e = self.make()
         self.addCleanup(e.close)
         self.assertTrue(e.delegate("read", "request-a")["duplicate"])
+        self.assertEqual(self.calls[0][1].pop("session").thread, "")
         self.assertEqual(self.calls, [("read", dict(mode="live", workspace=str(self.root), repo_only=True,
                                                     profile=e.profiles.pick("account")))])
         self.assertEqual(self.bridge.sent[0][0], "report-"+key)
@@ -120,10 +121,11 @@ class OnlineTests(TestCase):
         key = e.submit("inspect", goal=True)
         self.assertTrue(self.bridge.report.wait(3))
         e.set_permission("full", previous="read", confirm=True)
-        e._receive(dict(kind="reply", request_id="request-goal-"+key, text="full", id="reply"))
+        e._receive(dict(kind="reply", request_id="request-launch-"+key, text="full", id="reply"))
+        with self.assertRaises(ValueError):
+            e.start_request("request-launch-"+key)
         e.pool.shutdown(wait=True)
-        self.assertEqual(len(self.calls), 1)
-        self.assertEqual(self.calls[0][1].get("permission", "read"), "read")
+        self.assertEqual(len(self.calls), 0)
         self.assertEqual(e.state()["tasks"][0]["permission"], "read")
 
     def test_legacy_database_migration_marks_original_reports(self):

@@ -74,12 +74,16 @@ class ProfileTests(TestCase):
         self.change("select", id=uid)
         with self.assertRaises(ValueError):
             e.submit("old window", goal=True, expected_revision="initial")
+        with self.assertRaises(ValueError):
+            e.submit("private", goal=True)
+        self.change("expose", id=uid, exposed="1")
         key = e.submit("check", goal=True)
         self.assertTrue(self.bridge.report.wait(3))
+        e.start_request("request-launch-"+key, "context")
         self.change(id=uid, **(ACCOUNT | {"model": "model-b", "context": "96000"}))
         self.change("select", id="account")
         self.change("delete", id=uid)
-        e._receive(dict(kind="reply", id="ok", text="switch models", request_id="request-goal-"+key))
+        e._receive(dict(kind="reply", id="ok", text="switch models", request_id="request-launch-"+key))
         e.pool.shutdown(wait=True)
         p = self.runner.call_args.kwargs["profile"]
         self.assertEqual((p.model, p.effort, p.context), ("model-a", "low", 64000))
@@ -141,6 +145,33 @@ class ProfileTests(TestCase):
         self.assertEqual(len(other.shared()), 1)
         self.assertEqual(other.shared()[0]["id"], "account")
 
+    def test_memory_consent_is_local_per_profile_and_snapshotted(self):
+        e = self.engine
+        self.assertFalse(e.profiles.pick().memory)
+        self.change(**ACCOUNT, memory="1", exposed="1")
+        uid = e.shared_profiles()[1]["id"]
+        stored = profiles.Catalog(e.db, e.permission_key, True)
+        self.assertTrue(stored.pick(uid).memory)
+        self.assertFalse(stored.pick().memory)
+        self.assertNotIn("memory", json.dumps(stored.shared()))
+        info = e.delegate("inspect", "test-memory", uid)
+        self.assertNotIn("memory", info["profile"])
+        self.change(**ACCOUNT, id=uid, memory="0")
+        e.pool.shutdown(wait=True)
+        self.assertFalse(e.profiles.pick(uid).memory)
+        self.assertTrue(self.runner.call_args.kwargs["profile"].memory)
+        self.assertTrue(e.state()["tasks"][0]["profile"]["memory"])
+        with self.assertRaises(ValueError):
+            self.change(**ACCOUNT, id=uid, memory="yes")
+
+    def test_changed_relay_cannot_inherit_another_endpoints_memory_consent(self):
+        with mock.patch.object(profiles, "_dpapi", return_value=b"dummy"):
+            first = profiles.Profile.parse(dict(RELAY, memory="1"))
+            same = profiles.Profile.parse(dict(RELAY, key=""), first)
+            changed = profiles.Profile.parse(dict(RELAY, url="https://other.invalid/v1"), first)
+        self.assertTrue(same.memory)
+        self.assertFalse(changed.memory)
+
     def test_account_probes_are_local_and_do_not_save_or_publish_draft(self):
         e = self.engine
         before = e.state()["profiles"]
@@ -183,11 +214,21 @@ class ProfileTests(TestCase):
                 listing = await mcp.local_provider.get_tool("list_codex_profiles")
                 delegate = await mcp.local_provider.get_tool("delegate_to_codex")
                 self.assertEqual(set(delegate.parameters["properties"]),
-                                 {"goal","idempotency_key","profile_id"})
+                                 {"goal","idempotency_key","profile_id","session_id","context"})
                 self.assertEqual(set(delegate.parameters["required"]), {"goal","idempotency_key"})
                 with self.assertRaises(ToolError):
                     await listing.fn()
-                with mock.patch.object(online, "authorize"), mock.patch.object(online,"subscription",return_value=1):
+                start = await mcp.local_provider.get_tool("start_conductor_request")
+                self.assertEqual(set(start.parameters["properties"]), {"request_id", "context", "session_id"})
+                self.assertEqual(start.parameters["required"], ["request_id"])
+                agents = await mcp.local_provider.get_tool("list_codex_sessions")
+                for tool, args in [(start, ("bogus",)), (agents, ())]:
+                    with self.assertRaises(ToolError):
+                        await tool.fn(*args)
+                with mock.patch.object(online, "authorize"), mock.patch.object(online,"subscription",return_value=4_000_000_000):
+                    self.assertFalse((await agents.fn())["sessions"])
+                    with self.assertRaises(ToolError):
+                        await start.fn("bogus")
                     self.assertEqual((await listing.fn())["profiles"],self.engine.shared_profiles())
                     with self.assertRaises(ToolError):
                         await delegate.fn("test","mcp-check-id","hidden")

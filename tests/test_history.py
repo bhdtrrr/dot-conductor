@@ -1,0 +1,186 @@
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import tempfile
+import threading
+from unittest import TestCase, mock, skipUnless
+from uuid import uuid4
+
+from conductor.engine import Engine
+from conductor.history import read_index
+from conductor import orchestrator as o
+from tests.test_online import Bridge
+from tests.test_probe import Endpoint, ThreadingHTTPServer
+
+
+def fixture(home, work):
+    thread = str(uuid4())
+    folder = home / "sessions" / "2026" / "12" / "24"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"rollout-test-{thread}_{uuid4()}.jsonl"
+    path.write_text("PRIVATE TRANSCRIPT")
+    with closing(sqlite3.connect(home / "state_5.sqlite")) as db, db:
+        db.execute("""CREATE TABLE IF NOT EXISTS threads(id PRIMARY KEY, rollout_path, cwd, title, name,
+                   updated_at, model_provider, source, archived, thread_source, attached_thread_parent_id)""")
+        db.execute("INSERT INTO threads VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                   (thread, str(path), str(work), "private prompt", "private title", 1734900000,
+                    "openai", "vscode", 0, "user", None))
+    return thread
+
+
+class LocalHistory(TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.home = self.root / "home"
+        self.enterContext(mock.patch.dict(os.environ, CODEX_HOME=str(self.home)))
+        self.tid = fixture(self.home, self.root)
+        self.runs = []
+
+    def open(self, owner="owner"):
+        def runner(goal, emit, cancel, **options):
+            self.runs.append(options)
+            emit("thread", options["session"].thread)
+            return "checked"
+        return Engine(self.root / "online.db", mode="live", bridge=Bridge(), runner=runner,
+                      workspace=str(self.root), delegation=True, owner_binding=owner)
+
+    def grant(self, engine):
+        item = engine.history(dict(action="list"))["items"][0]
+        return dict(item, action="share", alias="public label", confirm="share", profile_id="account",
+                    revision=engine.profiles.revision, permission=engine.permission)
+
+    def update(self, **changes):
+        with closing(sqlite3.connect(self.home / "state_5.sqlite")) as db, db:
+            db.execute("UPDATE threads SET " + ",".join(k+"=?" for k in changes), tuple(changes.values()))
+
+    def test_opt_in_and_revoke_on_same_native_thread(self):
+        with closing(self.open()) as e:
+            self.assertEqual(e.sessions()["sessions"], [])
+            proposal = self.grant(e)
+            self.assertEqual(proposal["title"], "private title")
+            self.assertNotIn("private", str(e.state()))
+            self.assertEqual(e.sessions()["sessions"], [])
+            for invalid in (dict(confirm=""), dict(profile_id=""), dict(alias=""), dict(permission="full"),
+                            dict(workspace="untrusted"), dict(updated="wrong"), dict(revision="stale")):
+                with self.assertRaises(ValueError):
+                    e.history(proposal | invalid)
+            sid = e.history(proposal)["session_id"]
+            with self.assertRaises(ValueError):
+                e.history(proposal)
+            with self.assertRaises(ValueError):
+                e.delegate("bad", "no-raw-id", session_id=self.tid)
+            item, = e.sessions()["sessions"]
+            self.assertTrue(item["resumable"])
+            self.assertEqual(item["title"], "public label")
+            for text in ("private", self.tid, str(self.root), "openai"):
+                self.assertNotIn(text, str(item))
+        with closing(self.open("other")) as e:
+            self.assertFalse(e.sessions()["sessions"])
+            with self.assertRaises(ValueError):
+                e.delegate("bad", "other-owner", session_id=sid)
+        with closing(self.open()) as e:
+            first = e.delegate("one", "history-1", session_id=sid)
+            e.pool.shutdown(wait=True)
+            self.assertEqual(self.runs[0]["session"].thread, self.tid)
+            self.assertEqual(self.runs[0]["session"].native_provider, "openai")
+            self.assertEqual(e.sessions()["sessions"][0]["task_id"], first["task_id"])
+            self.assertNotIn(self.tid, json.dumps(e.sessions()))
+        with closing(self.open()) as e:
+            e.submit("next", goal=True, session_id=sid)
+            self.assertFalse(e.sessions()["sessions"][0]["resumable"])
+            with self.assertRaises(ValueError):
+                e.delegate("overlap", "history-2", session_id=sid)
+            e.history(dict(action="revoke", session_id=sid))
+            self.assertFalse(e.sessions()["sessions"])
+            self.assertEqual(e.state()["tasks"][0]["status"], "cancelled")
+            self.assertFalse(any(t["resumable"] for t in e.state()["tasks"]))
+            new = e.history(self.grant(e))["session_id"]
+            self.assertNotEqual(sid, new)
+            with self.assertRaises(ValueError):
+                e.delegate("revoked", "history-3", session_id=sid)
+
+    def test_exclusions_and_removed_index(self):
+        for field, value, original in (("archived", 1, 0), ("source", "subagent", "vscode"),
+                                       ("attached_thread_parent_id", "child", None),
+                                       ("thread_source", "automation", "user")):
+            self.update(**{field: value})
+            self.assertFalse(read_index())
+            self.update(**{field: original})
+        with closing(self.open()) as e:
+            sid = e.history(self.grant(e))["session_id"]
+            self.update(rollout_path=str(self.root / "other.jsonl"))
+            self.assertFalse(e.sessions()["sessions"])
+            self.assertTrue(e.history(dict(action="list"))["items"][0]["reason"])
+            with self.assertRaises(ValueError):
+                e.delegate("bad", "wrong-file", session_id=sid)
+            self.update(archived=1)
+            e.history(dict(action="revoke", session_id=sid))
+            self.assertFalse(e.sessions()["sessions"])
+            self.assertFalse(self.runs)
+
+    def test_cross_project_requires_full_and_pins_exact_destination(self):
+        work = self.root / "elsewhere"
+        work.mkdir()
+        self.update(cwd=str(work))
+        with closing(self.open()) as e:
+            with self.assertRaises(ValueError):
+                e.history(self.grant(e))
+            e.set_permission("full", previous="read", confirm=True)
+            sid = e.history(self.grant(e))["session_id"]
+            self.update(cwd=str(self.root))
+            with self.assertRaises(ValueError):
+                e.delegate("bad", "replaced", session_id=sid)
+            self.update(cwd=str(work))
+            e.delegate("ok", "original", session_id=sid)
+            e.pool.shutdown(wait=True)
+            self.assertEqual(self.runs[0]["workspace"], str(work))
+            e.set_permission("read", previous="full")
+            self.assertFalse(e.sessions()["sessions"])
+            with self.assertRaises(ValueError):
+                e.delegate("bad", "new-permission", session_id=sid)
+
+    def test_channel_mismatch_and_invalid_provider(self):
+        self.update(model_provider="OpenAI")
+        with closing(self.open()) as e, self.assertRaises(ValueError):
+            e.history(self.grant(e))
+        self.update(model_provider="x.tools")
+        self.assertTrue(read_index()[self.tid]["reason"])
+        with self.assertRaisesRegex(RuntimeError, "review"):
+            o._verdict('{"passed":true,"result":"OK","review":"","rework":[]}', lambda *_: None)
+
+    @skipUnless(shutil.which("codex"), "requires local Codex")
+    def test_real_cli_resumes_indexed_custom_provider_only_in_fake_home(self):
+        # A separate fake desktop home, provider ID and model. Never contact a real account.
+        work = self.root / "project"
+        work.mkdir()
+        home = self.root / "fake"
+        home.mkdir()
+        self.enterContext(mock.patch.dict(os.environ, CODEX_HOME=str(home)))
+        self.enterContext(mock.patch.object(o.Profile, "key", return_value="fake-local-only"))
+        endpoint = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), Endpoint))
+        endpoint.full, endpoint.requests = False, []
+        threading.Thread(target=endpoint.serve_forever, daemon=True).start()
+        self.addCleanup(endpoint.shutdown)
+        url = f"http://127.0.0.1:{endpoint.server_port}/v1"
+        threads = []
+
+        def call(model, prompt, tid=""):
+            p = o.Profile("test", "test", "relay", model, "auto", url=url, sealed="fake")
+            args = o._command("auto", profile=p, native_provider="OpenAI")
+            session = o.Session(home, tid, "OpenAI")
+            def emit(stage, text):
+                if stage == "thread":
+                    threads.append(text)
+            o._process(args, prompt, str(work), lambda: None, emit, profile=p, structured=False, session=session)
+        call("lab/a", "LOCAL_TEST_PREVIOUS_TURN")
+        entry = read_index()[threads[0]]
+        self.assertEqual(entry["provider"], "OpenAI")
+        self.assertEqual(entry["reason"], "")
+        call("lab/b", "LOCAL_TEST_NEW_TURN", threads[0])
+        self.assertEqual(threads, [threads[0]] * 2)
+        self.assertEqual([r["model"] for _, _, r in endpoint.requests], ["lab/a", "lab/b"])
+        self.assertIn("LOCAL_TEST_PREVIOUS_TURN", str(endpoint.requests[-1][2]))
+        self.assertTrue(all(auth == "Bearer fake-local-only" for _, auth, _ in endpoint.requests))

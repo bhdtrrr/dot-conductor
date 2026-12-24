@@ -4,12 +4,12 @@ from contextlib import contextmanager
 import hashlib
 import os
 from pathlib import Path
-import sys
 import threading
 
 from .bridge import DotBridge, BridgeError
 from .engine import Engine
 from .server import DesktopServer
+from .viewer import show_window
 
 
 @contextmanager
@@ -89,10 +89,7 @@ def main():
                     service = threading.Thread(target=server.serve_forever, daemon=True)
                     service.start()
                     try:
-                        webview.create_window("Dot Conductor", server.start_url, width=1180,
-                                              height=790, min_size=(440, 560))
-                        webview.start(gui="edgechromium" if sys.platform == "win32" else None,
-                                      private_mode=True)
+                        show_window(webview, server.start_url)
                     finally:
                         server.shutdown()
                         service.join()

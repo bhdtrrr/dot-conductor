@@ -52,6 +52,7 @@ def install():
     link.TargetPath = str(python)
     link.Arguments = "-I app/conductor/service.py"
     link.WorkingDirectory = str(HOME)
+    link.IconLocation = str(dest / "ui/icon.ico") + ",0"
     link.Description = "Dot Conductor Live"
     link.Save()
     print("当前 Windows 用户登录后将启动 Dot Conductor Live。")

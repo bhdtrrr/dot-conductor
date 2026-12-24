@@ -111,6 +111,8 @@
     $("model-id").value = p?.model || "";
     $("model-effort").value = p?.effort || "auto";
     $("model-context").value = p?.context || "";
+    $("model-memory").checked = !!p?.memory;
+    $("memory-note").hidden = !p?.memory;
     $("expose-row").hidden = !state.remote;
     $("model-expose").checked = !!p?.exposed;
     showProvider();
@@ -122,6 +124,7 @@
     return {action, id: editing?.id || "", name: $("model-name").value, provider: $("provider").value,
       model: $("model-id").value, effort: $("model-effort").value, context: $("model-context").value,
       url: relay ? $("base-url").value : "", key: relay ? $("api-key").value : "",
+      memory: $("model-memory").checked ? "1" : "0",
       exposed: $("model-expose").checked ? "1" : "0"};
   }
 
@@ -161,7 +164,13 @@
   $("back-profiles").onclick = $("keep-profile").onclick = list;
   $("confirm-delete").onclick = () => change({action: "delete", id: editing.id});
   $("provider").onchange = showProvider;
-  form.oninput = () => message();
+  form.oninput = event => {
+    message();
+    if (event.target === $("base-url") || event.target === $("provider")) {
+      $("model-memory").checked = false;
+    }
+    $("memory-note").hidden = !$("model-memory").checked;
+  };
   function test(test_mode) {
     if (form.reportValidity()) change({...fields("test"), test_mode});
   }

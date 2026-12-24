@@ -6,8 +6,13 @@
   <title>Dot Conductor</title>
   <link rel="icon" href="/icon.svg">
   <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/appearance.css">
+  <link rel="stylesheet" href="/motion.css">
+  <script defer src="/display.js"></script>
+  <script defer src="/appearance.js"></script>
   <script defer src="/app.js"></script>
   <script defer src="/profiles.js"></script>
+  <script defer src="/history.js"></script>
 </head>
 <body>
   <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -23,26 +28,88 @@
   </svg>
   <header>
     <h1><img src="/icon.svg" width="32" height="32" alt="">Dot Conductor</h1>
+    <div id="project" hidden>
+      <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7V5a1 1 0 0 1 1-1h5l2 3h9a1 1 0 0 1 1 1v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Zm0 3h18"/></svg>
+      <span id="workspace"></span>
+    </div>
     <button id="mobile-tasks" class="quiet" aria-expanded="false" aria-controls="tasks">
       <svg class="icon" aria-hidden="true"><use href="#i-layers"/></svg>任务<span id="active-count"></span>
     </button>
     <button id="connection" type="button" aria-live="polite" disabled>正在连接</button>
+    <button id="display" class="quiet" type="button" popovertarget="display-panel" aria-label="显示设置" title="显示设置 · 主题、头像、字号与侧栏" disabled>
+      <span aria-hidden="true">Aa</span>
+    </button>
     <button id="help" class="quiet" aria-label="使用说明" title="使用说明">
       <svg class="icon" aria-hidden="true"><use href="#i-help"/></svg>
     </button>
   </header>
+  <section id="display-panel" popover aria-labelledby="display-title">
+    <div class="display-heading">
+      <h2 id="display-title">显示设置</h2>
+      <button type="button" class="quiet" popovertarget="display-panel" popovertargetaction="hide" aria-label="关闭显示设置">
+        <svg class="icon" aria-hidden="true"><use href="#i-close"/></svg>
+      </button>
+    </div>
+    <div class="appearance">
+      <div class="appearance-heading">
+        <span id="theme-title">主题配色</span>
+        <span id="appearance-status" role="status"></span>
+      </div>
+      <div class="theme-picker" role="radiogroup" aria-labelledby="theme-title">
+        <label class="theme-card theme-fresh">
+          <input type="radio" name="theme" value="fresh" checked>
+          <span class="theme-sample" aria-hidden="true"></span>
+          <span class="theme-name">清新</span>
+        </label>
+        <label class="theme-card theme-cute">
+          <input type="radio" name="theme" value="cute">
+          <span class="theme-sample" aria-hidden="true"></span>
+          <span class="theme-name">可爱</span>
+        </label>
+      </div>
+      <div class="avatar-row">
+        <button type="button" id="choose-avatar" aria-describedby="avatar-note" title="选择 PNG、JPG 或 WebP 图片，最大 8 MB">
+          <span class="avatar-frame">
+            <img class="dot-avatar" src="/icon.svg" width="48" height="48" alt="">
+            <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 16.5 16.5 4a2.5 2.5 0 0 1 3.5 3.5L7.5 20 3 21zM14 6.5l3.5 3.5"/></svg>
+          </span>
+          <span>Dot 头像<small>选择图片</small></span>
+        </button>
+        <input type="file" id="avatar-file" accept="image/png,image/jpeg,image/webp" hidden>
+        <button type="button" id="reset-avatar" hidden>恢复默认头像</button>
+      </div>
+      <p id="avatar-note">头像会居中裁切，仅保存在本机。</p>
+      <p id="appearance-error" role="alert" hidden></p>
+    </div>
+    <div class="display-option">
+      <label for="text-scale">页面字号</label>
+      <output for="text-scale" id="scale-value">100%</output>
+      <div class="scale-control">
+        <button class="quiet" id="scale-down" aria-label="减小字号">−</button>
+        <input id="text-scale" type="range" min="80" max="150" step="5" value="100">
+        <button class="quiet" id="scale-up" aria-label="增大字号">+</button>
+      </div>
+    </div>
+    <p class="zoom-hint">Ctrl + 滚轮缩放整页，Ctrl + 0 复位</p>
+    <div class="display-option panel-size">
+      <label for="task-width">侧栏宽度</label>
+      <output for="task-width" id="width-value"></output>
+      <input id="task-width" type="range" min="280" max="1200" step="1">
+    </div>
+    <div class="display-option panel-size">
+      <label for="task-height">侧栏高度</label>
+      <output for="task-height" id="height-value"></output>
+      <input id="task-height" type="range" min="30" max="100" step="1">
+    </div>
+    <div class="display-footer">
+      <button id="reset-display" type="button">还原字号和侧栏</button>
+      <span id="display-status" role="status"></span>
+    </div>
+  </section>
   <div id="error" role="alert" hidden></div>
   <main>
     <section class="chat" aria-label="助手对话">
-      <div id="message-tools" hidden>
-        <div class="switch" role="group" aria-label="筛选消息">
-          <button type="button" id="all-messages" aria-pressed="true">本机记录</button>
-          <button type="button" id="dot-replies" aria-pressed="false">Dot 回复</button>
-        </div>
-        <small>仅同步委派和回传消息</small>
-      </div>
-      <div id="timeline" tabindex="0">
-        <p id="no-replies" hidden>还没有收到 Dot 回传的回复。</p>
+      <div id="timeline" tabindex="0" aria-label="聊天记录">
         <div class="welcome" id="welcome">
           <svg class="orbit" viewBox="0 0 138 100" aria-hidden="true">
             <defs>
@@ -66,7 +133,7 @@
             <circle cx="32" cy="76" r="3" fill="#aea9ff"/>
           </svg>
           <h2>今天想做点什么？</h2>
-          <p id="intro">先和 Dot 聊聊，或委派一项任务。任务进行时也能随时插话。</p>
+          <p id="intro">直接说你想聊什么、查什么或做什么。需要时，Dot 会找 Codex 帮忙。</p>
           <div class="examples">
             <button type="button" data-example="梳理当前项目的目录结构，说明程序入口、核心模块和关键依赖。">
               <svg class="icon" aria-hidden="true"><use href="#i-map"/></svg>
@@ -82,26 +149,32 @@
       </div>
       <div class="dock">
         <button id="latest" hidden>查看新消息 ↓</button>
-        <div id="access-bar" hidden>
-          <button id="profiles" type="button" aria-haspopup="dialog" title="模型与渠道">
-            <svg class="icon" aria-hidden="true"><use href="#i-layers"/></svg>
-            <span id="profile-label">模型</span>
-          </button>
-          <button id="permissions" type="button" aria-haspopup="dialog">
-            <svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg>
-            <span id="access-label"></span>
-          </button>
-          <p id="workspace"></p>
-        </div>
         <form id="composer">
+          <div id="resume-bar" hidden>
+            <span id="resume-target"></span>
+            <button id="new-session" type="button">取消指定</button>
+          </div>
           <textarea rows="2" id="prompt" maxlength="8000" aria-label="消息内容" placeholder="给 Dot 发消息…" autofocus></textarea>
           <div class="toolbar">
-            <div class="switch" role="group" aria-label="发送方式">
+            <div id="legacy-routes" class="switch" role="group" aria-label="发送方式" hidden>
               <button type="button" id="chat" aria-pressed="true">
                 <svg class="icon" aria-hidden="true"><use href="#i-chat"/></svg>对话
               </button>
               <button type="button" id="delegate" aria-pressed="false">
                 <svg class="icon" aria-hidden="true"><use href="#i-flow"/></svg>委派
+              </button>
+            </div>
+            <div id="access-bar" hidden>
+              <button id="profiles" type="button" aria-haspopup="dialog" title="模型与渠道">
+                <svg class="icon" aria-hidden="true"><use href="#i-layers"/></svg>
+                <span id="profile-label">模型</span>
+              </button>
+              <button id="permissions" type="button" aria-haspopup="dialog" title="执行权限">
+                <svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg>
+                <span id="access-label"></span>
+              </button>
+              <button id="history" hidden type="button" aria-haspopup="dialog">
+                <svg class="icon" aria-hidden="true"><use href="#i-chat"/></svg>本机会话
               </button>
             </div>
             <span class="shortcut">Shift + Enter 换行</span>
@@ -114,6 +187,11 @@
       </div>
     </section>
     <aside id="tasks" aria-labelledby="tasks-title">
+      <div id="width-grip" class="grip" role="separator" tabindex="0" aria-label="调整后台任务宽度"
+           aria-controls="tasks" aria-orientation="vertical" title="左右拖动调整宽度，双击恢复自动宽度"></div>
+      <div id="height-grip" class="grip" role="separator" tabindex="0" aria-label="调整后台任务高度"
+           aria-controls="tasks" aria-orientation="horizontal" title="上下拖动调整高度，双击恢复全高"></div>
+      <div id="corner-grip" class="grip" aria-hidden="true" title="拖动调整大小，双击恢复默认尺寸"></div>
       <div class="aside-title">
         <svg class="icon" aria-hidden="true"><use href="#i-layers"/></svg>
         <h2 id="tasks-title">后台任务</h2>
@@ -140,7 +218,7 @@
             <path d="m70 56 3 3 6-6" stroke="#756fdb" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
           <h3>暂无后台任务</h3>
-          <p>选择「委派」发送目标后，<br>就能在这里跟踪执行进度。</p>
+          <p>Codex 接手后，<br>可以在这里跟踪执行进度。</p>
         </div>
         <div id="cards"></div>
       </div>
@@ -174,7 +252,11 @@
         <label>推理强度<select id="model-effort"><option value="auto">跟随模型默认</option><option>low</option><option>medium</option><option>high</option><option>xhigh</option></select></label>
         <label>上下文窗口（tokens）<input id="model-context" type="number" min="1" max="2147483647" placeholder="自动，跟随模型"></label>
       </div>
-      <label id="expose-row"><input id="model-expose" type="checkbox">向 Dot 开放此配置</label>
+      <div class="profile-options">
+        <label id="memory-row"><input id="model-memory" type="checkbox" aria-describedby="memory-note">共享本机 Codex 记忆（读写）</label>
+        <label id="expose-row"><input id="model-expose" type="checkbox">向 Dot 开放此配置</label>
+        <small id="memory-note" hidden>正式委派会使用本机记忆并保留会话，供 Codex 后台整理。记忆可能含其他项目的信息，会发送给所选模型服务。两种测试均不读写记忆。</small>
+      </div>
       <section id="probe-panel" aria-label="Codex CLI 测试">
         <div class="probe-controls">
           <b>Codex CLI</b>
@@ -208,7 +290,6 @@
       <dt>本机接单上限</dt><dd>每小时 12 项</dd>
       <dt>订阅到期时间</dt><dd id="remote-expiry"></dd>
     </dl>
-    <p>本机记录包含在这里发送的消息、Dot 提交的任务及回传的回复。官方私聊中的其他消息不会同步。</p>
     <p id="remote-error" role="alert" hidden></p>
     <div class="actions"><button type="button" id="pause-remote"></button></div>
   </dialog>
@@ -236,6 +317,38 @@
       <button type="button" id="save-access">保存权限</button>
     </div>
   </dialog>
+  <dialog id="history-dialog" aria-labelledby="history-title">
+    <form method="dialog">
+      <h2 id="history-title">本机 Codex 会话</h2>
+      <button class="quiet" aria-label="关闭本机会话"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+    </form>
+    <section id="history-browse">
+      <p>仅在本机检索。逐条开放后，Dot 才能列出并继续这些会话。</p>
+      <div class="history-filters">
+        <input type="search" id="history-search" aria-label="搜索会话" placeholder="标题、项目或日期（年-月-日）" maxlength="180">
+        <label><input type="checkbox" id="shared-only"> 仅看已开放</label>
+      </div>
+      <div id="history-list" role="list" aria-label="会话列表"></div>
+      <div class="list-actions">
+        <small id="history-count" role="status"></small>
+        <button type="button" id="history-refresh">刷新</button>
+      </div>
+    </section>
+    <section id="history-edit" hidden>
+      <h3 id="history-original"></h3>
+      <small id="history-cwd"></small>
+      <label>给 Dot 显示的名称<input id="history-alias" maxlength="80" autocomplete="off"></label>
+      <label>续聊使用的模型<select id="history-model"></select></label>
+      <p id="history-model-info"></p>
+      <p id="history-disclosure"></p>
+      <p>请先停止在其他窗口操作该会话。续聊会写入原会话，所选模型服务会收到相关历史，交付内容将回传给 Dot。</p>
+      <div class="row-actions">
+        <button type="button" id="history-back">返回列表</button>
+        <button type="button" class="primary" id="history-share">确认向 Dot 开放</button>
+      </div>
+    </section>
+    <p id="history-error" role="alert" hidden></p>
+  </dialog>
   <dialog id="guide" aria-labelledby="guide-title">
     <form method="dialog">
       <h2 id="guide-title">使用说明</h2>
@@ -244,10 +357,17 @@
     <p id="guide-mode"></p>
     <div id="guide-chat">
       <h3>对话</h3>
-      <p>输入问题后按 Enter 发送，按 Shift + Enter 换行。「Dot 回复」仅显示通过桥接回传的内容，不同步官方私聊全文。</p>
+      <p>按 Enter 发送，按 Shift + Enter 换行。向上滚动可查看更早的消息。</p>
     </div>
     <h3>委派</h3>
-    <p>在输入框里明确提出任务。请写明目标、约束和验收标准。展开任务可查看进度、结果或取消。</p>
+    <p>在线时直接描述需求，Dot 会判断是否需要 Codex。提到以前的工作时，Dot 可查找已开放的会话。也可以点击「继续此会话」指定目标。展开任务可查看进度、结果或取消。</p>
+    <p>在线客户端还可在「本机会话」中搜索已有 Codex 会话、设置公开名称或撤销开放。撤销后不会删除原会话或已交付的消息。</p>
+    <h3>后台任务</h3>
+    <p>每轮委派对应一条任务，续聊也会新增一条。普通对话和任务内部的子代理不计入。侧栏展示最近 60 条，等待启动、排队、执行和等待汇报都计入「进行中」。</p>
+    <h3>显示设置</h3>
+    <p>按住 Ctrl 滚动鼠标滚轮，或按 Ctrl + 加号、Ctrl + 减号缩放整页。Ctrl + 0 恢复 100%，保留单独设置的字号和侧栏尺寸。</p>
+    <p>点击右上角 Aa 切换主题、更换 Dot 头像或调整页面字号。头像支持 8 MB 以内的 PNG、JPG 和 WebP 图片，只影响本机聊天界面。</p>
+    <p>拖动任务侧栏的左边、下边或左下角可调整大小，双击对应边缘恢复默认。窄窗口中任务单独显示。</p>
     <h3>示例</h3>
     <p>点击示例会把任务填入输入框，确认内容后再发送。</p>
   </dialog>

@@ -39,6 +39,24 @@ class OrchestratorTests(unittest.TestCase):
         self.assertIn("模拟", result)
         self.assertEqual({s for s, _ in self.events}, {"plan", "work", "review"})
 
+    def test_only_opted_in_real_tasks_use_persistent_codex_memory(self):
+        for provider in ("relay", "account"):
+            for enabled, probe in ((False, False), (True, False), (True, True)):
+                p = o.Profile("profile", "name", provider, "model-a", "high", memory=enabled,
+                              url="https://relay.invalid/v1", sealed="dummy")
+                args = o._command(p.effort, profile=p, probe=probe)
+                shared = enabled and not probe
+                self.assertEqual("--read-memories" in args, shared)
+                self.assertEqual("memories.generate_memories=true" in args, shared)
+                self.assertEqual("--ephemeral" in args, not shared)
+                self.assertEqual(args[args.index("memories")-1], "--enable" if shared else "--disable")
+                self.assertIn("--ignore-user-config", args)
+                if provider == "relay" and shared:
+                    self.assertIn('cli_auth_credentials_store="ephemeral"', args)
+                    self.assertIn('memories.consolidation_model="model-a"', args)
+                    self.assertIn('memories.extract_model="model-a"', args)
+                    self.assertIn("memories.max_rollouts_per_startup=0", args)
+
     def test_one_owner_can_finish_without_workers(self):
         with patch.object(o, "_process", return_value=answer()) as cli:
             self.assertEqual(self.live(), "已修订报告")
