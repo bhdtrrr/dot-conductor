@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dot Conductor</title>
+  <link rel="icon" href="/icon.svg">
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-chat" viewBox="0 0 24 24"><path d="M20.8 11.4a8.5 8.5 0 0 1-9 8.2 11 11 0 0 1-4-.7l-5 1.4 1.6-4.4A8 8 0 0 1 3 11.4a8.6 8.6 0 0 1 9-8.2 8.5 8.5 0 0 1 8.8 8.2Z"/><path d="M8 11.5h.1m3.9 0h.1m3.9 0h.1" stroke-width="2.5"/></symbol>
+    <symbol id="i-flow" viewBox="0 0 24 24"><rect x="3.5" y="3" width="6" height="6" rx="1.5"/><rect x="14.5" y="15" width="6" height="6" rx="1.5"/><path d="M6.5 9v6a3 3 0 0 0 3 3h5m-1-12h6m-3-3 3 3-3 3"/></symbol>
+    <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.6 9c.6-3 5-2.6 5 .3 0 2.2-2.6 2.2-2.6 4.1m0 3h.02" /></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m2 7.3 10-5 10 5-10 5-10-5Zm0 4.8L12 17l10-4.9M2 17l10 5 10-5"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M12 20V4M5 11l7-7 7 7"/></symbol>
+    <symbol id="i-inspect" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.5"/><path d="m16 16 5 5m-13-10 2 2 3.6-4"/></symbol>
+    <symbol id="i-map" viewBox="0 0 24 24"><rect x="8.5" y="2" width="7" height="5.5" rx="1.2"/><rect x="2" y="16" width="7" height="5.5" rx="1.2"/><rect x="15" y="16" width="7" height="5.5" rx="1.2"/><path d="M12 8v4m-6.5 4v-4h13v4"/></symbol>
+  </svg>
+  <header>
+    <h1><img src="/icon.svg" width="32" height="32" alt="">Dot Conductor</h1>
+    <button id="mobile-tasks" class="quiet" aria-expanded="false" aria-controls="tasks">
+      <svg class="icon" aria-hidden="true"><use href="#i-layers"/></svg>任务<span id="active-count"></span>
+    </button>
+    <div id="connection" role="status">正在连接</div>
+    <button id="help" class="quiet" aria-label="使用说明" title="使用说明">
+      <svg class="icon" aria-hidden="true"><use href="#i-help"/></svg>
+    </button>
+  </header>
+  <div id="error" role="alert" hidden></div>
+  <main>
+    <section class="chat" aria-label="助手对话">
+      <div id="timeline" tabindex="0">
+        <div class="welcome" id="welcome">
+          <svg class="orbit" viewBox="0 0 138 100" aria-hidden="true">
+            <defs>
+              <linearGradient id="ink" x1="0" x2=".9" y1=".8" y2=".1">
+                <stop stop-color="#8579ff"/><stop offset="1" stop-color="#4032d6"/>
+              </linearGradient>
+              <ellipse id="ring" cx="69" cy="50" rx="42" ry="19"/>
+            </defs>
+            <g fill="none" stroke="url(#ink)" stroke-width="1.7">
+              <use href="#ring" transform="rotate(-62 69 50)" opacity=".35"/>
+              <use href="#ring" transform="rotate(-54 69 50)" opacity=".55"/>
+              <use href="#ring" transform="rotate(-46 69 50)" opacity=".75"/>
+              <use href="#ring" transform="rotate(-38 69 50)" opacity=".9"/>
+              <use href="#ring" transform="rotate(-30 69 50)"/>
+              <use href="#ring" transform="rotate(-22 69 50)" opacity=".8"/>
+              <use href="#ring" transform="rotate(-14 69 50)" opacity=".6"/>
+              <use href="#ring" transform="rotate(-6 69 50)" opacity=".35"/>
+            </g>
+            <circle cx="69" cy="50" r="9" fill="url(#ink)"/>
+            <circle cx="101" cy="26" r="6" fill="#ffb044" stroke="white" stroke-width="2"/>
+            <circle cx="32" cy="76" r="3" fill="#aea9ff"/>
+          </svg>
+          <h2>今天想做点什么？</h2>
+          <p>先和 Dot 聊聊，或委派一项任务。任务进行时也能随时插话。</p>
+          <div class="examples">
+            <button type="button" data-example="梳理当前项目的目录结构，说明程序入口、核心模块和关键依赖。">
+              <svg class="icon" aria-hidden="true"><use href="#i-map"/></svg>
+              <span>梳理项目结构<small>了解入口、模块和依赖</small></span>
+            </button>
+            <button type="button" data-example="审查最近一次提交，列出潜在的回归风险，并给出可执行的测试建议。">
+              <svg class="icon" aria-hidden="true"><use href="#i-inspect"/></svg>
+              <span>审查最近改动<small>找出风险，补充测试建议</small></span>
+            </button>
+          </div>
+        </div>
+        <div id="messages" role="log" aria-label="对话记录"></div>
+      </div>
+      <div class="dock">
+        <button id="latest" hidden>查看新消息 ↓</button>
+        <form id="composer">
+          <textarea rows="2" id="prompt" maxlength="8000" aria-label="消息内容" placeholder="给 Dot 发消息…" autofocus></textarea>
+          <div class="toolbar">
+            <div class="switch" role="group" aria-label="发送方式">
+              <button type="button" id="chat" aria-pressed="true">
+                <svg class="icon" aria-hidden="true"><use href="#i-chat"/></svg>对话
+              </button>
+              <button type="button" id="delegate" aria-pressed="false">
+                <svg class="icon" aria-hidden="true"><use href="#i-flow"/></svg>委派
+              </button>
+            </div>
+            <span class="shortcut">Shift + Enter 换行</span>
+            <button id="send" type="submit" title="发送消息 (Enter)" aria-label="发送消息" disabled>
+              <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg>
+            </button>
+          </div>
+        </form>
+        <p id="hint" role="status"></p>
+      </div>
+    </section>
+    <aside id="tasks" aria-labelledby="tasks-title">
+      <div class="aside-title">
+        <svg class="icon" aria-hidden="true"><use href="#i-layers"/></svg>
+        <h2 id="tasks-title">后台任务</h2>
+        <span id="count">0</span>
+        <button class="quiet" id="close-tasks" aria-label="返回对话">
+          <svg class="icon" aria-hidden="true"><use href="#i-close"/></svg>
+        </button>
+      </div>
+      <nav aria-label="筛选任务">
+        <button aria-pressed="true" data-filter="all">全部</button>
+        <button aria-pressed="false" data-filter="active">进行中</button>
+        <button aria-pressed="false" data-filter="past">已结束</button>
+      </nav>
+      <div id="task-stream">
+        <div class="empty" id="empty">
+          <svg width="100" height="80" viewBox="0 0 100 80" aria-hidden="true">
+            <g fill="white" stroke="#d6daeb" stroke-width="1.4">
+              <rect x="15" y="23" rx="7" width="56" height="40" transform="rotate(-12 43 43)"/>
+              <rect x="23" y="18" rx="7" width="56" height="40" transform="rotate(9 51 38)"/>
+              <rect x="25" y="21" rx="7" width="56" height="40"/>
+            </g>
+            <path d="M36 34h29M36 42h19M36 50h25" stroke="#d6daeb" stroke-width="3" stroke-linecap="round"/>
+            <circle cx="75" cy="56" r="12" fill="#eaeaff" stroke="white" stroke-width="2"/>
+            <path d="m70 56 3 3 6-6" stroke="#756fdb" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <h3>暂无后台任务</h3>
+          <p>选择「委派」发送目标后，<br>就能在这里跟踪执行进度。</p>
+        </div>
+        <div id="cards"></div>
+      </div>
+    </aside>
+  </main>
+  <dialog id="guide" aria-labelledby="guide-title">
+    <form method="dialog">
+      <h2 id="guide-title">使用说明</h2>
+      <button class="quiet" aria-label="关闭说明" autofocus><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+    </form>
+    <p id="guide-mode"></p>
+    <h3>对话</h3>
+    <p>输入问题后按 Enter 发送。等待回复时可以继续提问，按 Shift + Enter 换行。</p>
+    <h3>委派</h3>
+    <p>在输入框里明确提出任务。请写明目标、约束和验收标准。委派后可继续对话，展开任务可查看进度、结果或取消。</p>
+    <h3>示例</h3>
+    <p>点击示例会把任务填入输入框，确认内容后再发送。</p>
+  </dialog>
+</body>
+</html>

@@ -1,0 +1,109 @@
+"""An ephemeral loopback origin for the desktop window. Never expose this server."""
+from __future__ import annotations
+
+from http.cookies import SimpleCookie, CookieError
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import secrets
+import threading
+
+_UI = Path(__file__).with_name("ui")
+_ASSETS = {"/": ("index.html", "text/html"), "/style.css": ("style.css", "text/css"),
+           "/app.js": ("app.js", "text/javascript"), "/icon.svg": ("icon.svg", "image/svg+xml")}
+
+
+class DesktopServer(ThreadingHTTPServer):
+    def __init__(self, engine):
+        super().__init__(("127.0.0.1", 0), Handler)
+        self.engine = engine
+        self.origin = f"http://127.0.0.1:{self.server_port}"
+        self.key = secrets.token_urlsafe(32)
+        self.cookie = "conductor_" + secrets.token_hex(6)
+        self.start_path = "/open/" + secrets.token_urlsafe(32)
+        self.start_url = self.origin + self.start_path
+        self.claim = threading.Lock()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(5)
+
+    def log_message(self, *args):
+        pass  # The one-use entry URL must not reach logs.
+
+    def _reply(self, status, payload, mime="application/json", headers=()):
+        data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", mime + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", "default-src 'none'; connect-src 'self'; "
+                         "style-src 'self'; script-src 'self'; img-src 'self'; "
+                         "frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        for name, value in headers:
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _origin_ok(self):
+        return (self.headers.get("Host") == self.server.origin.removeprefix("http://")
+                and self.headers.get("Origin", self.server.origin) == self.server.origin)
+
+    def _allowed(self):
+        jar = SimpleCookie()
+        try:
+            jar.load(self.headers.get("Cookie", ""))
+        except CookieError:
+            return False
+        key = jar.get(self.server.cookie)
+        return bool(self._origin_ok() and key and key.value.isascii()
+                    and secrets.compare_digest(key.value, self.server.key))
+
+    def do_GET(self):
+        with self.server.claim:
+            if self._origin_ok() and self.path == self.server.start_path:
+                self.server.start_path = None
+                return self._reply(303, b"", headers=[
+                    ("Location", "/"), ("Set-Cookie", f"{self.server.cookie}={self.server.key}; "
+                                         "HttpOnly; SameSite=Strict; Path=/")])
+        if not self._allowed():
+            return self._reply(403, {"error": "请从桌面程序重新打开。"})
+        if self.path in _ASSETS:
+            filename, mime = _ASSETS[self.path]
+            return self._reply(200, (_UI / filename).read_bytes(), mime)
+        if self.path == "/api/state" and self.headers.get("X-Conductor") == "1":
+            return self._reply(200, self.server.engine.state())
+        self._reply(404, {"error": "未知请求"})
+
+    def do_POST(self):
+        if not self._allowed() or self.headers.get("X-Conductor") != "1":
+            return self._reply(403, {"error": "请求未授权"})
+        if self.headers.get_content_type() != "application/json":
+            return self._reply(415, {"error": "仅支持 JSON"})
+        try:
+            n = int(self.headers.get("Content-Length", "0"))
+            if not 0 < n <= 100000 or self.headers.get("Transfer-Encoding"):
+                raise ValueError
+            payload = json.loads(self.rfile.read(n).decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError
+            for value in payload.values():
+                if not isinstance(value, str):
+                    raise ValueError
+                value.encode("utf-8")
+        except (ValueError, RecursionError):
+            return self._reply(400, {"error": "消息格式或长度不正确。"})
+        try:
+            if self.path == "/api/cancel":
+                self.server.engine.cancel(payload.get("id"))
+                return self._reply(200, {"ok": True})
+            if self.path in ("/api/chat", "/api/goals"):
+                key = self.server.engine.submit(payload.get("text"), goal=self.path == "/api/goals")
+                return self._reply(202, {"id": key})
+            self._reply(404, {"error": "未知请求"})
+        except ValueError as exc:
+            self._reply(400, {"error": str(exc)})

@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dot-conductor"
+version = "0.1.0"
+description = "A desktop inbox and read-only orchestration workbench for your dot"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+desktop = ["pywebview>=5.3,<7"]
+
+[project.scripts]
+dot-conductor = "conductor.__main__:main"
+
+[tool.setuptools]
+packages = ["conductor", "conductor.ui"]
+
+[tool.setuptools.package-data]
+"conductor.ui" = ["*.html", "*.css", "*.js", "*.svg"]
