@@ -5,7 +5,7 @@
 <h1 align="center">Dot Conductor</h1>
 
 <p align="center">
-  <strong>Dot Conductor 让你自由选择 Codex 模型，随时为新任务切换配置，可视化管理后台任务与会话。</strong><br>
+  <strong>Dot Conductor 让你自由选择gpt dots的 Codex 模型，随时为新任务切换配置，可视化管理后台任务与会话。</strong><br>
   在同一个 Windows 窗口里，左侧和官方 Dot 对话，右侧跟踪本机 Codex 的执行进度、核对结果。
 </p>
 
