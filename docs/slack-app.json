@@ -1,0 +1,16 @@
+{
+  "display_information": {
+    "name": "Dot Conductor",
+    "description": "Send messages to your personal Dot and follow its Slack DM thread from your local desktop."
+  },
+  "oauth_config": {
+    "scopes": {
+      "user": ["chat:write", "im:read", "im:history"]
+    }
+  },
+  "settings": {
+    "org_deploy_enabled": false,
+    "socket_mode_enabled": false,
+    "token_rotation_enabled": false
+  }
+}
