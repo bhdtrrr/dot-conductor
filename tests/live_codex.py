@@ -69,7 +69,7 @@ async def exercise(service, settings, origin, root):
         await asyncio.to_thread(engine.close)
 
 
-async def main():
+async def main(exercise_fn=exercise, *, service_factory=None):
     import uvicorn
     from dots_bridge import DotsBridge, Settings, create_app
     from dots_bridge.config import write_config
@@ -81,7 +81,7 @@ async def main():
         origin = f"http://127.0.0.1:{port}"
         settings = Settings.from_file(write_config(root / "bridge.toml", origin))
         settings.port = port
-        service = DotsBridge(settings)
+        service = service_factory(settings, root) if service_factory else DotsBridge(settings)
         # Use a fresh store and keep outbound webhooks off. Only the subscriber
         # side is simulated. Engine sends and consumes via the real HTTP API.
         app = create_app(settings, bridge=service, start_worker=False)
@@ -97,7 +97,7 @@ async def main():
                 "destination": {"url": "https://unused.invalid", "secret": "unused"},
                 "expires_at": time.time() + 3600, "verified_at": time.time(),
             })
-            await exercise(service, settings, origin, root)
+            await exercise_fn(service, settings, origin, root)
         finally:
             server.should_exit = True
             await serving

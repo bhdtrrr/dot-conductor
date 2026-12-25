@@ -10,6 +10,7 @@
   <link rel="stylesheet" href="/motion.css">
   <script defer src="/display.js"></script>
   <script defer src="/appearance.js"></script>
+  <script defer src="/direct.js"></script>
   <script defer src="/app.js"></script>
   <script defer src="/profiles.js"></script>
   <script defer src="/history.js"></script>
@@ -146,16 +147,16 @@
           </div>
         </div>
         <div id="messages" role="log" aria-label="对话记录"></div>
-        <div id="live-agents" aria-label="Codex 实时进度"></div>
       </div>
       <div class="dock">
         <button id="latest" hidden>查看新消息 ↓</button>
         <form id="composer">
           <div id="resume-bar" hidden>
             <span id="resume-target"></span>
+            <button id="resume-direct" type="button" aria-haspopup="dialog" hidden>与 Codex 直聊</button>
             <button id="new-session" type="button">取消指定</button>
           </div>
-          <textarea rows="2" id="prompt" maxlength="8000" aria-label="消息内容" placeholder="给 Dot 发消息…" autofocus></textarea>
+          <textarea rows="2" id="prompt" aria-label="消息内容" placeholder="给 Dot 发消息…" autofocus></textarea>
           <div class="toolbar">
             <div id="legacy-routes" class="switch" role="group" aria-label="发送方式" hidden>
               <button type="button" id="chat" aria-pressed="true">
@@ -194,17 +195,20 @@
            aria-controls="tasks" aria-orientation="horizontal" title="上下拖动调整高度，双击恢复全高"></div>
       <div id="corner-grip" class="grip" aria-hidden="true" title="拖动调整大小，双击恢复默认尺寸"></div>
       <div class="aside-title">
-        <svg class="icon" aria-hidden="true"><use href="#i-layers"/></svg>
+        <button id="session-back" type="button" hidden>
+          <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg>返回列表
+        </button>
+        <svg class="icon task-logo" aria-hidden="true"><use href="#i-layers"/></svg>
         <h2 id="tasks-title">后台任务</h2>
-        <span id="count" role="status">进行中 0</span>
+        <span id="count" role="status">进行中 0 轮</span>
         <button class="quiet" id="close-tasks" aria-label="返回对话">
           <svg class="icon" aria-hidden="true"><use href="#i-close"/></svg>
         </button>
       </div>
-      <nav aria-label="筛选任务">
-        <button aria-pressed="true" data-filter="all" title="最近 60 轮及所有进行中的任务，每次续聊单独计数">全部 <span id="count-all">0</span></button>
-        <button aria-pressed="false" data-filter="active">进行中 <span id="count-active">0</span></button>
-        <button aria-pressed="false" data-filter="past">已结束 <span id="count-past">0</span></button>
+      <nav id="session-filter" aria-label="按会话筛选">
+        <button aria-pressed="true" data-filter="all" title="最近 60 轮及进行中任务所属的会话">全部 <span id="count-all">0 个会话</span></button>
+        <button aria-pressed="false" data-filter="active">进行中 <span id="count-active">0 个会话</span></button>
+        <button aria-pressed="false" data-filter="past">已结束 <span id="count-past">0 个会话</span></button>
       </nav>
       <div id="task-stream">
         <div class="empty" id="empty">
@@ -223,8 +227,79 @@
         </div>
         <div id="cards"></div>
       </div>
+      <div id="session-panel" hidden>
+        <div class="session-heading">
+          <h2 id="session-name"></h2>
+          <button class="edit-session" id="session-rename" type="button" aria-label="重命名会话" title="重命名会话">
+            <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 16.5 16.5 4a2.5 2.5 0 0 1 3.5 3.5L7.5 20 3 21zM14 6.5l3.5 3.5"/></svg>
+          </button>
+        </div>
+        <p id="session-info"></p>
+        <div id="session-actions" hidden>
+          <button id="open-direct" type="button" aria-haspopup="dialog" aria-controls="direct-dialog">
+            <svg class="icon" aria-hidden="true"><use href="#i-chat"/></svg>与 Codex 直聊
+          </button>
+          <button id="resume-dot" type="button" title="在主对话中指定此会话，由 Dot 处理">通过 Dot 继续</button>
+        </div>
+        <div id="session-stream" tabindex="0" aria-label="会话各轮执行记录">
+          <p id="session-notice" role="status" hidden></p>
+          <div id="session-rounds"></div>
+        </div>
+      </div>
     </aside>
   </main>
+  <dialog id="direct-dialog" aria-labelledby="direct-heading" aria-describedby="direct-note">
+    <div class="direct-head">
+      <span class="codex-mark" aria-hidden="true">&gt;_</span>
+      <div>
+        <h2 id="direct-heading">与 Codex 直聊</h2>
+        <p id="direct-title"></p>
+      </div>
+      <button type="button" class="quiet" id="direct-close" aria-label="关闭直聊">
+        <svg class="icon" aria-hidden="true"><use href="#i-close"/></svg>
+      </button>
+    </div>
+    <div id="direct-stream" role="log" aria-label="本机记录的请求和 Codex 回复" tabindex="0"></div>
+    <div class="direct-footer">
+      <div id="direct-meta"></div>
+      <form id="direct-form">
+        <textarea id="direct-prompt" rows="2" aria-label="直接发给 Codex"
+                  placeholder="直接发给这个 Codex 会话…" autofocus></textarea>
+        <div class="direct-toolbar">
+          <span id="direct-status" role="status"></span>
+          <span class="shortcut">Shift + Enter 换行</span>
+          <button id="direct-stop" type="button" class="stop-wait" hidden>停止本轮</button>
+          <button id="direct-send" type="submit" title="发送给 Codex (Enter)" aria-label="发送给 Codex" disabled>
+            <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg>
+          </button>
+        </div>
+      </form>
+      <p id="direct-error" role="alert" hidden></p>
+      <p id="direct-note">直聊不转发给 Dot。后续委派到同一会话时，Codex 仍可参考这里的内容。</p>
+    </div>
+  </dialog>
+  <dialog id="rename-dialog" aria-labelledby="rename-heading">
+    <form id="rename-form">
+      <div class="rename-head">
+        <h2 id="rename-heading">重命名会话</h2>
+        <button type="button" class="quiet" id="rename-close" aria-label="关闭重命名">
+          <svg class="icon" aria-hidden="true"><use href="#i-close"/></svg>
+        </button>
+      </div>
+      <div class="rename-field">
+        <label for="rename-input">会话名称</label>
+        <span id="rename-count"></span>
+        <input id="rename-input" type="text" autocomplete="off" aria-describedby="rename-tip rename-error" autofocus>
+      </div>
+      <p id="rename-tip">只在本机显示，不会更改 Dot 看到的名称。</p>
+      <p id="rename-error" role="alert" hidden></p>
+      <div class="rename-actions">
+        <button type="button" id="rename-reset">恢复默认名称</button>
+        <button type="button" id="rename-cancel">取消</button>
+        <button type="submit" id="rename-save" class="primary">保存</button>
+      </div>
+    </form>
+  </dialog>
   <dialog id="model-dialog" aria-labelledby="model-title">
     <form method="dialog">
       <h2 id="model-title">模型与渠道</h2>
@@ -315,7 +390,7 @@
       <dt>上次检测</dt><dd id="remote-check"></dd>
       <dt>最近消息 · 桥接到平台</dt><dd id="remote-receipt"></dd>
       <dt>平台收件到 Dot 响应</dt><dd id="remote-response"></dd>
-      <dt>本机接单上限</dt><dd>每小时 12 项</dd>
+      <dt>本机并发</dt><dd id="worker-count"></dd>
       <dt>订阅到期时间</dt><dd id="remote-expiry"></dd>
     </dl>
     <p id="remote-error" role="alert" hidden></p>
@@ -332,7 +407,7 @@
         <span><b>仓库开发</b><small>可在工作区编辑、执行本地命令和测试。关闭网络访问。</small></span>
       </label>
       <label><input type="radio" name="level" value="full">
-        <span><b>完全访问</b><small>可联网、运行命令、读写仓库外文件。使用当前系统账号权限。</small></span>
+        <span><b>完全访问 · 自动审核</b><small>以当前账号联网、运行命令、读写仓库外文件。需要审批时由 Codex 自动审核，可能额外计费。明确禁止的操作仍会被拦截。</small></span>
       </label>
     </div>
     <label id="risk" hidden><input type="checkbox" id="confirm-full">
@@ -391,10 +466,13 @@
       <p>按 Enter 发送，按 Shift + Enter 换行。向上滚动可查看更早的消息。</p>
     </div>
     <h3>委派</h3>
-    <p>在线时直接描述需求，Dot 会判断是否需要 Codex。提到以前的工作时，Dot 可查找已开放的会话。也可以点击「继续此会话」指定目标。展开任务可查看进度、结果或取消。</p>
+    <p>在线时直接描述需求，Dot 会判断是否需要 Codex。提到以前的工作时，Dot 可查找已开放的会话。也可以点击「通过 Dot 继续」指定目标。展开任务可查看进度、结果或取消。</p>
     <p>在线客户端还可在「本机会话」中搜索已有 Codex 会话、设置公开名称或撤销开放。撤销后不会删除原会话或已交付的消息。</p>
+    <h3>与 Codex 直聊</h3>
+    <p>在右栏选择会话后点「与 Codex 直聊」，也可以在「本机会话」里点已开放会话的「直聊」。可查看个人原话、Dot 委派和 Codex 原始回复。展开 Dot 卡片可查看补充背景。从 Dot 私聊启动的任务仅显示 Dot 提交的目标，私聊原话不会同步。发送时由普通 Codex 在原线程直接回答，沿用原模型、记忆和权限，消耗模型额度。关闭窗口不会中断执行。</p>
     <h3>后台任务</h3>
-    <p>每轮委派对应一条任务，续聊也会新增一条。普通对话和任务内部的子代理不计入。侧栏展示最近 60 条，等待启动、排队、执行和等待汇报都计入「进行中」。</p>
+    <p>同一会话的多轮任务合并显示，默认用第一条用户消息命名。点铅笔可以重命名或恢复默认名称。点会话可在整个右栏查看各轮进度和结果，返回后保留原来的筛选。</p>
+    <p>每轮委派计为一项任务。等待启动、排队、执行和等待汇报都计入「进行中」。支持追加的任务可在右栏点「补充指令」，直接发给当前轮次，不新建任务。</p>
     <h3>显示设置</h3>
     <p>按住 Ctrl 滚动鼠标滚轮，或按 Ctrl + 加号、Ctrl + 减号缩放整页。Ctrl + 0 恢复 100%，保留单独设置的字号和侧栏尺寸。</p>
     <p>点击右上角 Aa 切换主题、更换 Dot 头像或调整页面字号。头像支持 8 MB 以内的 PNG、JPG 和 WebP 图片，只影响本机聊天界面。</p>

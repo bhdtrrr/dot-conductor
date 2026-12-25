@@ -121,10 +121,16 @@ class SteeringTests(TestCase):
         self.assertEqual(e.message_page()["messages"][-1]["kind"], "report")
         self.assertEqual(e.message_page()["messages"][-2], local)
 
+    def test_long_steer_is_not_truncated(self):
+        text = "追加说明"*20000 + "END"
+        result = steering.from_desktop(self.e, self.body | dict(text=text))
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual(self.seen, [text])
+
     def test_no_retarget_no_expansion_and_no_auto_retry(self):
         e = self.e
         for diff in [dict(task_id="anything"), dict(revision="bad"), dict(permission="full"),
-                     dict(text=""), dict(text="x"*8001), dict(id="")]:
+                     dict(text=""), dict(text="x"*262145), dict(id="")]:
             with self.assertRaises(ValueError):
                 steering.from_desktop(e, self.body | diff)
         e.pause_delegation(True)

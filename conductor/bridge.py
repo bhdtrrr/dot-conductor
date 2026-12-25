@@ -3,14 +3,21 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from collections import deque
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from threading import Lock
 from urllib.parse import urlsplit
 
+from .pages import PAGE_CHARS
+
 
 class BridgeError(RuntimeError):
     """Safe to display. Never include credentials, message text or response bodies."""
+
+
+class BridgeCapacityError(BridgeError):
+    """The standalone bridge cannot store this body. Retrying will not help."""
 
 
 _CONSUMER = "/api/consumers/dot-conductor"
@@ -21,7 +28,8 @@ _MAX_BYTES = 8 * 1024 * 1024
 class DotBridge:
     """One ordered inbox consumer per bridge. Sending is independent of receiving."""
 
-    def __init__(self, base_url: str, token: str):
+    def __init__(self, base_url: str, token: str, *, pages=None):
+        self._pages = pages
         try:
             url = urlsplit(base_url)
             self._host, self._port = url.hostname, url.port
@@ -48,7 +56,7 @@ class DotBridge:
         headers = {"Authorization": "Bearer " + self._token}
         body = None
         if payload is not None:
-            body = json.dumps(payload).encode("utf-8")
+            body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             headers["Content-Type"] = "application/json"
         try:
             conn.request("POST" if payload is not None else "GET", path, body, headers)
@@ -76,9 +84,29 @@ class DotBridge:
 
     def send(self, text: str, *, idempotency_key: str | None = None) -> str:
         """A returned ID confirms storage by the bridge, not delivery to the dot."""
-        if not isinstance(text, str) or not text.strip() or len(text) > 16_000:
-            raise BridgeError("消息须为 1–16000 字符的非空文本")
+        if not isinstance(text, str) or not text.strip():
+            raise BridgeError("消息须为非空文本")
         payload = {"text": text, "channel": _CHANNEL}
+        if len(text) > 16_000:
+            report = (idempotency_key or "").startswith(("report-", "failure-"))
+            field = "report_tail" if report else "message_tail"
+            note = (f"长{'报告' if report else '消息'}。正文末尾请接上 metadata.{field}，读完再处理。"
+                    "如未显示，请用本事件的 request_id 调用 get_message 读取。\n")
+            split = 16_000 - len(note)
+            payload.update(text=note + text[:split], metadata={field: text[split:]})
+        # Leave room for the bridge's event envelope within its 256 KiB wire limit.
+        # Check serialized UTF-8, including escaped content, not a character count.
+        if len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()) > 240 * 1024:
+            if self._pages is None or not idempotency_key:
+                raise BridgeCapacityError("消息超出单条桥接事件容量。请用常驻客户端分页传输。")
+            try:
+                meta = self._pages.save(idempotency_key, text)
+            except sqlite3.Error:
+                raise BridgeError("无法保存消息分页，未发送。") from None
+            note = (f"长消息共 {meta['pages']} 页，下方仅为预览。用本事件的 request_id 调用 get_message，"
+                    "按 metadata.next_page 继续读取，拼接所有 text 后再处理。"
+                    "仅使用原始事件编号回复或处理请求，交付报告不得启动任务。\n")
+            payload.update(text=note + text[:PAGE_CHARS], metadata=meta)
         if idempotency_key is not None:
             payload["idempotency_key"] = idempotency_key
         request_id = self._request("/api/messages", payload).get("request_id")

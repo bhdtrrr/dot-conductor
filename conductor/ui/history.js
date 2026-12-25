@@ -58,7 +58,15 @@
       details.append(element("small", "", note));
       details.title = row.workspace;
       if (row.session_id) {
-        const resume = element("button", "", "继续"), revoke = element("button", "remove", "撤销开放");
+        const direct = element("button", "", "直聊");
+        direct.title = "直接和原会话的 Codex 聊天";
+        direct.disabled = busy || !!row.reason || !row.session_key;
+        direct.onclick = () => {
+          if (busy || sending) return;
+          dialog.close();
+          openDirectSession(row.session_key);
+        };
+        const resume = element("button", "", "找 Dot"), revoke = element("button", "remove", "撤销开放");
         resume.disabled = !profile || !row.resumable || busy;
         resume.onclick = () => {
           if (busy || sending) return;
@@ -76,7 +84,7 @@
           }
           await load({action: "revoke", session_id: row.session_id});
         };
-        controls.append(resume, revoke);
+        controls.append(direct, resume, revoke);
         box.append(details, controls);
       } else {
         const check = element("input", "history-check");

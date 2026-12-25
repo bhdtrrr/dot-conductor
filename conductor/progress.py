@@ -6,11 +6,13 @@ from pathlib import Path
 import re
 
 from .history import read_index
+from .reports import OUTCOMES
 
 
 _STAGES = {
     "plan": "Codex 主 Agent 已接手，正在安排执行。",
     "work": "Codex 正在执行任务。",
+    "approval": "Codex 正在自动审核操作。",
     "delegate": "主 Agent 正在协调子代理。",
     "review": "主 Agent 正在验收。",
     "rework": "主 Agent 正在处理返工。",
@@ -40,7 +42,7 @@ def require_access(engine, task_id):
     """Return a delegated turn only while still shared. Caller holds engine.lock."""
     if not (engine.delegation and isinstance(task_id, str) and re.fullmatch("[0-9a-f]{32}", task_id)):
         raise ValueError(_UNAVAILABLE)
-    turn = engine.db.execute("""SELECT a.*, t.profile_id, t.permission, t.status, d.created
+    turn = engine.db.execute("""SELECT a.*, t.profile_id, t.permission, t.status, t.outcome, d.created
         FROM agent_turns a JOIN tasks t ON t.id=a.task JOIN delegations d ON d.task=a.task
         WHERE a.task=? AND a.scope=?""", (task_id, engine.permission_key)).fetchone()
     # Only Conductor-generated handles may be returned. An underlying CLI
@@ -70,6 +72,12 @@ def _snapshot(engine, turn):
     events = engine.db.execute("SELECT stage,time FROM events WHERE task=? ORDER BY rowid",
                                (key,)).fetchall()
     stage, summary = stage_summary(events) if status == "running" else (status, _STATUS[status])
+    if turn["codex_mode"] == "standard":
+        summary = {"running": "普通 Codex 正在执行。", "reporting": "普通 Codex 已回复，等待 Dot 汇报。",
+                   "done": "普通 Codex 已回复，Dot 已汇报。",
+                   "undelivered": "普通 Codex 已回复，未收到 Dot 最终汇报。"}.get(status, summary)
+    if status == "failed" and turn["outcome"] in OUTCOMES:
+        summary = OUTCOMES[turn["outcome"]]
     # A desktop request may have waited before Dot accepted it.
     start = datetime.fromtimestamp(turn["created"], timezone.utc)
     updated = max(start, datetime.fromisoformat(events[-1]["time"])) if events else start
@@ -77,7 +85,7 @@ def _snapshot(engine, turn):
     grant = engine._grant(turn["session"])
     workspace = grant["workspace"] if grant else engine.workspace
     return dict(task_id=key, session_id=turn["session"], project=Path(workspace).name or "本机项目",
-                status=status, stage=stage, summary=summary,
+                status=status, stage=stage, summary=summary, codex_mode=turn["codex_mode"],
                 started_at=start.isoformat(timespec="milliseconds"),
                 updated_at=updated.isoformat(timespec="milliseconds"),
                 elapsed_seconds=max(0, int((end - start).total_seconds())),

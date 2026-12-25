@@ -40,7 +40,7 @@ def main():
     p.add_argument("--workspace", type=Path, help="已授权分析的本地 Git 仓库")
     delivery = p.add_mutually_exclusive_group()
     delivery.add_argument("--share-results", action="store_true",
-                          help="向 Dot 发送验收报告前 2000 字符，由 Dot 汇报（--live 默认）")
+                          help="向 Dot 发送完整报告，包括未通过验收的结果（--live 默认）")
     delivery.add_argument("--private-results", action="store_true",
                           help="仅保存在本地，不向 Dot 发送报告")
     p.add_argument("--data-dir", type=Path, default=Path.home() / ".dot-conductor")

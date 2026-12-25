@@ -10,12 +10,18 @@ const cancellable = task => ["waiting", "queued", "running"].includes(task.statu
 const active = task => cancellable(task) || task.status === "reporting";
 const states = {waiting: "等待 Dot 启动", queued: "等待中", running: "进行中", reporting: "等待 Dot 汇报",
   undelivered: "未收到汇报", done: "已完成", failed: "未完成", cancelled: "已取消"};
-const stages = {plan: "接手", work: "执行", delegate: "分派", rework: "返工",
+const outcomeLabels = {partial: "部分完成", blocked: "受阻", failed: "执行失败",
+  error: "执行异常", unverified: "未能核实", invalid: "报告格式异常", cancelled: "已取消"};
+const taskLabel = task => task.outcome === "answered" && task.status === "done" ? "已回复" :
+  outcomeLabels[task.outcome] || states[task.status] || task.status;
+const codexLabel = task => task.direct ? "Codex 直聊" : ({standard: "普通 Codex", orchestrated: "编排 Codex"}[task.codex_mode] || "");
+const taskClass = task => ["partial", "blocked"].includes(task.outcome) ? task.outcome : task.status;
+const stages = {plan: "接手", work: "执行", approval: "自动审核", delegate: "分派", rework: "返工",
   review: "验收", delivery: "交付", system: "状态", steer: "追加指令"};
 const bridges = {demo: "本地演示", codex: "本地 Codex", connected: "桥接在线", offline: "桥接离线", unconfigured: "未配置桥接"};
 const levels = {read: "只读", workspace: "仓库开发", full: "完全访问"};
 const kinds = {acknowledgement: "已接单", report: "最终汇报", progress: "进度",
-  failure: "状态回复", push: "推送", chat: "回复", slack: "Slack"};
+  failure: "结果汇报", push: "推送", chat: "回复", slack: "Slack"};
 let previousLevel, savingAccess = false, savingRemote = false;
 const narrow = matchMedia("(max-width: 760px)");
 const drafts = {chat: "", delegate: ""};
@@ -80,6 +86,9 @@ async function api(path, body, waitRevision) {
   if (path === "state" && waitRevision != null) {
     options.headers["X-Wait-Revision"] = String(waitRevision);
   }
+  if (path === "state" && selectedSessionKey) {
+    options.headers["X-Conductor-Session"] = selectedSessionKey;
+  }
   if (body) {
     options.method = "POST";
     options.headers["Content-Type"] = "application/json";
@@ -97,7 +106,7 @@ async function api(path, body, waitRevision) {
     const response = await fetch("/api/" + path, {...options, signal: controller.signal});
     if (!response.ok) {
       const error = await response.json().catch(() => ({}));
-      throw new Error(error.error || "请求失败（" + response.status + "）");
+      throw Object.assign(new Error(error.error || "请求失败（" + response.status + "）"), {status: response.status});
     }
     const data = await response.json();
     // A newly opened panel can still be served by a worker finishing older tasks.
@@ -115,6 +124,71 @@ function showError(text) {
   $("error").hidden = !text;
 }
 
+const renameDialog = $("rename-dialog"), renameInput = $("rename-input");
+let renameTarget = null, savingTitle = false;
+
+function updateRenameForm() {
+  if (!renameTarget) return;
+  const value = renameInput.value.trim();
+  const length = Array.from(value).length;
+  $("rename-count").textContent = length + " / 80";
+  $("rename-count").classList.toggle("over-limit", length > 80);
+  renameInput.setAttribute("aria-invalid", String(length > 80));
+  $("rename-save").disabled = savingTitle || !length || length > 80 || value === renameTarget.custom;
+  $("rename-reset").hidden = !renameTarget.custom;
+  for (const id of ["rename-reset", "rename-close", "rename-cancel", "rename-input"]) {
+    $(id).disabled = savingTitle;
+  }
+}
+
+function renameSession(task, triggerButton) {
+  if (savingTitle || !task.session_key) return;
+  // Pin the session when opening. Polling may change the sidebar order while editing.
+  renameTarget = {key: task.session_key, custom: task.session_custom_title || "", triggerButton};
+  renameInput.value = renameTarget.custom;
+  renameInput.placeholder = task.session_default_title || task.session_title;
+  $("rename-reset").title = "恢复为「" + renameInput.placeholder + "」";
+  $("rename-error").hidden = true;
+  updateRenameForm();
+  renameDialog.showModal();
+  renameInput.select();
+}
+
+async function saveSessionTitle(title) {
+  if (!renameTarget || savingTitle) return;
+  savingTitle = true;
+  updateRenameForm();
+  try {
+    const result = await api("session-title", {session_key: renameTarget.key, title});
+    if (resumeTask?.session_key === renameTarget.key) resumeTask.session_title = result.session_title;
+    await refresh();
+    renameDialog.close();
+  } catch (error) {
+    $("rename-error").textContent = error.message;
+    $("rename-error").hidden = false;
+  } finally {
+    savingTitle = false;
+    updateRenameForm();
+    if (renameDialog.open) renameInput.focus();
+  }
+}
+
+renameInput.oninput = () => {
+  $("rename-error").hidden = true;
+  updateRenameForm();
+};
+$("rename-form").onsubmit = event => {
+  event.preventDefault();
+  if (!$("rename-save").disabled) saveSessionTitle(renameInput.value.trim());
+};
+$("rename-reset").onclick = () => saveSessionTitle("");
+$("rename-cancel").onclick = $("rename-close").onclick = () => renameDialog.close();
+renameDialog.oncancel = event => { if (savingTitle) event.preventDefault(); };
+renameDialog.onclose = () => {
+  renameTarget?.triggerButton?.focus({preventScroll: true});
+  renameTarget = null;
+};
+
 function configureCodex() {
   route = "delegate";
   $("guide-chat").hidden = true;
@@ -130,7 +204,7 @@ function describeProfile(p) {
 
 function composeFollowup(task) {
   if (sending || !state.tasks.some(t => t.id === task.id && t.can_steer)) return;
-  resumeTask = {...task, direct: true};
+  resumeTask = {...task, steerOnly: true};
   showError("");
   updateControls();
   showTasks(false);
@@ -139,12 +213,14 @@ function composeFollowup(task) {
 function updateControls() {
   const delegate = route === "delegate";
   const follow = resumeTask;
-  const direct = follow?.direct;
+  const direct = follow?.steerOnly;
   const unavailable = direct && !state.tasks.some(t => t.id === follow.id && t.can_steer);
   $("resume-bar").hidden = !follow;
   $("new-session").disabled = sending;
+  $("resume-direct").hidden = !follow?.session_key || !!direct;
+  $("resume-direct").disabled = sending || !online;
   if (follow) $("resume-target").textContent = (direct ? "直达 Codex · 任务 " + follow.id.slice(0, 8) :
-    "继续 · " + shortSession(follow.session_id)) + " · " + follow.title;
+    "继续 · " + shortSession(follow.session_id)) + " · " + (follow.session_title || follow.title);
   $("project").hidden = !state?.workspace;
   $("access-bar").hidden = !state?.workspace;
   $("history").hidden = !state?.remote;
@@ -183,6 +259,7 @@ function updateControls() {
     connection.setAttribute("aria-haspopup", "dialog");
     connection.className = issue || (slack && r.slack.problem) ? "offline" : r.paused ? "paused" : checking ? "checking" : "connected";
     if (connection.textContent !== label) connection.textContent = label;
+    $("worker-count").textContent = r.workers ? r.workers + " 项，超出后排队 · 不限每小时接单数" : "请更新本机服务";
     $("remote-status").textContent = r.paused ? "已暂停" : issue || "已开启";
     $("remote-https").textContent = online ? https : "未知";
     $("remote-check").textContent = r.https_checked_at ?
@@ -197,7 +274,7 @@ function updateControls() {
     stop.disabled = !online || savingRemote;
   }
   const disabled = !online || state?.bridge === "unconfigured";
-  const sharing = state?.share_results ? "Dot 汇报 · 向 Dot 发送报告前 2000 字符" : "报告仅保存在本地";
+  const sharing = state?.share_results ? "Dot 汇报 · 回传完整报告" : "报告仅保存在本地";
   $("chat").setAttribute("aria-pressed", !delegate);
   $("delegate").setAttribute("aria-pressed", delegate);
   input.placeholder = direct ? "直接向正在执行的 Codex 补充要求…" :
@@ -220,8 +297,10 @@ function updateControls() {
   if (state?.mode === "codex") return;
   $("guide-mode").textContent = state?.mode === "live"
     ? (state.remote ? "Dot 优先用已有信息和自己的工具回答。需要本机执行、核实原会话或明确要求时，可按当前权限调用 Codex，可能消耗模型额度。续聊沿用原模型。点右上角的连接状态可暂停委派。" :
-        "Dot 负责对话和补充背景。") + "Codex 主 Agent 自主决定分工、验收和返工。" +
-      (state.share_results ? "验收后，目标和报告前 2000 字符会发送给 Dot，由它在对话中汇报。使用 --private-results 可关闭回传。" : "已关闭回传，报告仅保存在本地。")
+        "Dot 负责对话和补充背景。") + (state.remote ?
+        "普通 Codex 直接执行并回复，编排 Codex 可分工、验收和返工。可在消息中指定模式。" :
+        "Codex 主 Agent 自主决定分工、验收和返工。") +
+      (state.share_results ? "无论是否通过验收，都会把目标、完整结果、验收依据和返工记录交给 Dot 汇报。请勿在任务中包含凭据。" : "已关闭回传，报告仅保存在本地。")
     : "演示模式仅模拟对话和委派，数据保存在本地，不会调用真实模型。";
 }
 
@@ -360,7 +439,7 @@ function renderWaiting() {
   }
   // Waiting for the final report is not cancellable. Keep this out of the
   // paginated log so it never replaces an actual message as the history cursor.
-  const reports = state.tasks.filter(task => task.status === "reporting").length;
+  const reports = state.tasks.filter(task => task.awaiting_report || task.status === "reporting").length;
   let delivery = $("report-pending");
   if (reports) {
     if (!delivery) {
@@ -374,54 +453,6 @@ function renderWaiting() {
   }
 }
 
-// One short-lived card per active task, outside the paginated message log.
-const liveCards = new Map();
-function renderLiveProgress() {
-  const host = $("live-agents");
-  const live = state.tasks.filter(cancellable);
-  for (const [id, card] of liveCards) {
-    if (!live.some(t => t.id === id)) {
-      card.box.remove();
-      liveCards.delete(id);
-    }
-  }
-  for (const task of live) {
-    let card = liveCards.get(task.id);
-    if (!card) {
-      const box = element("article", "live-agent");
-      const meta = element("div", "live-meta");
-      const phase = element("b"), age = element("span", "live-age");
-      const title = element("strong", "live-title", task.title);
-      title.title = task.title;
-      const details = element("button", "", "详情");
-      details.type = "button";
-      details.onclick = () => focusTask(task.id);
-      const add = element("button", "live-add", "补充指令");
-      add.type = "button";
-      add.onclick = () => composeFollowup(card.task);
-      const summary = element("div", "live-note");
-      summary.setAttribute("role", "status");
-      meta.append(phase, age, add, details);
-      box.append(meta, title, summary);
-      host.append(box);
-      card = {box, phase, age, add, summary};
-      liveCards.set(task.id, card);
-    }
-    card.task = task;
-    const elapsed = Math.max(0, Math.floor((Date.now() - Date.parse(task.time)) / 1000)) || 0;
-    const since = elapsed >= 60 ? Math.floor(elapsed / 60) + " 分 " + elapsed % 60 + " 秒" : elapsed + " 秒";
-    taskText(card.age, task.id.slice(0, 8) + " · " + since);
-    const running = task.status === "running";
-    taskText(card.phase, (task.status === "waiting" ? "" : "Codex · ") +
-      (running && stages[task.stage] ? stages[task.stage] : states[task.status]));
-    card.add.hidden = !task.can_steer;
-    // Only user-facing runtime updates belong here. Never echo private Dot context.
-    const last = running && task.events.findLast(e => e.stage === task.stage);
-    const note = last?.text || task.stage_summary || "";
-    card.summary.hidden = !note;
-    taskText(card.summary, note);
-  }
-}
 
 function messageRow(message) {
   if (message.kind === "local_report" && message.role === "system") {
@@ -429,7 +460,10 @@ function messageRow(message) {
     result.dataset.id = message.id;
     const head = element("summary");
     const preview = element("span", "local-preview", message.text.replace(/\s+/g, " ").slice(0, 220));
-    head.append(element("b", "", "本地验收通过"), element("span", "", message.task_id?.slice(0, 8)),
+    const label = outcomeLabels[message.outcome];
+    if (label) result.classList.add("incomplete", message.outcome);
+    const heading = message.outcome === "answered" ? "普通 Codex 回复" : label || "本地验收通过";
+    head.append(element("b", "", heading), element("span", "", message.task_id?.slice(0, 8)),
       timestamp(message.time), preview);
     head.title = message.title || "查看本地报告";
     result.append(head, reportBody(message.text));
@@ -482,7 +516,6 @@ function renderMessages() {
   loadedMessages = true;
   const oldHeight = timeline.scrollHeight;
   renderWaiting();
-  renderLiveProgress();
   if (scrollNext || (followingLatest && (appended || oldHeight !== timeline.scrollHeight))) showLatest();
   else if (appended) $("latest").hidden = false;
   scrollNext = false;
@@ -521,29 +554,15 @@ async function cancelTask(id, button) {
   }
 }
 
-// Keep each disclosure mounted across polls and filter changes.
-const cards = new Map(), taskGroups = new Map();
+// Keep list entries and open rounds mounted across state refreshes.
+const cards = new Map(), taskGroups = new Map(), sessionRows = new Map();
 const roundStages = {waiting: "待启动", queued: "排队中", running: "执行中", reporting: "待汇报"};
+const sessionKey = task => task.session_key || task.id;
+const sessionTitle = task => task.session_title || task.title || "未命名会话";
+let selectedSessionKey = "", taskListScroll = 0;
 
 function taskText(node, value) {
   if (node.textContent !== String(value)) node.textContent = value;
-}
-
-function makeTaskGroup(session, open) {
-  const box = element("details", session ? "task-session" : "task-project");
-  const head = element("summary", "group-heading");
-  const name = element("span", "group-name"), count = element("span", "group-count");
-  head.append(name, count);
-  let preview;
-  if (session) {
-    preview = element("span", "group-preview");
-    head.append(preview);
-  } else {
-    head.prepend($("project").querySelector("svg").cloneNode(true));
-  }
-  box.open = open;
-  box.append(head);
-  return {box, head, name, count, preview};
 }
 
 // insertBefore on an already positioned node would disturb focus and scroll anchoring.
@@ -553,149 +572,219 @@ function placeTask(group, box) {
   group.last = box;
 }
 
-function renderTasks() {
-  const current = state.tasks.filter(active).length;
-  taskText($("count"), "进行中 " + current);
-  $("count").title = Object.entries(roundStages).map(([status, label]) =>
-    label + " " + state.tasks.filter(task => task.status === status).length).join(" · ");
-  taskText($("count-all"), state.tasks.length);
-  taskText($("count-active"), current);
-  taskText($("count-past"), state.tasks.length - current);
-  taskText($("active-count"), current || "");
+function makeProjectGroup() {
+  const box = element("section", "task-project"), head = element("h3", "group-heading");
+  const name = element("span", "group-name"), count = element("span", "group-count");
+  head.append($("project").querySelector("svg").cloneNode(true), name, count);
+  box.append(head);
+  return {box, head, name, count};
+}
 
-  // Order each group by its most recent matching round, with live work first.
-  const rows = state.tasks.map(task => ({
-    task, live: active(task), time: Date.parse(task.events.at(-1)?.time || task.time),
-    visible: filter === "all" || (filter === "active") === active(task)
-  })).sort((a, b) => b.visible - a.visible || b.live - a.live || b.time - a.time);
-  const root = {box: $("cards")}, groups = new Map(), seen = new Set();
-  function groupFor(parent, key, label, row) {
-    const session = parent !== root;
-    let group = groups.get(key);
-    if (!group) {
-      if (!taskGroups.has(key)) {
-        taskGroups.set(key, makeTaskGroup(session, !session || row.live || row === rows[0]));
-      }
-      group = taskGroups.get(key);
-      groups.set(key, group);
-      placeTask(parent, group.box);
-      group.last = group.head;
-      group.total = group.live = 0;
-      group.box.hidden = !row.visible;
-      taskText(group.name, label);
-      group.name.title = session ? row.task.session_id : label;
-      if (session) {
-        taskText(group.preview, row.task.title);
-        group.status = row.task.status;
-      }
-    }
-    if (row.visible) {
-      group.total++;
-      if (row.live) group.live++;
-    }
-    return group;
+function makeSessionRow() {
+  const box = element("div"), link = element("button", "session-link");
+  const title = element("strong", "session-label"), meta = element("span", "session-meta");
+  const badge = element("span", "state"), rounds = element("span");
+  const edit = $("session-rename").cloneNode(true);
+  edit.removeAttribute("id");
+  link.type = "button";
+  meta.append(badge, rounds);
+  link.append(title, meta);
+  box.append(link, edit);
+  const row = {box, link, title, meta, badge, rounds, edit};
+  link.onclick = () => openTaskSession(row.task);
+  edit.onclick = () => renameSession(row.task, edit);
+  return row;
+}
+
+function renderSessionList() {
+  // A live round takes priority over a newer finished round in the same session.
+  const sessions = new Map();
+  const ordered = state.tasks.map(task => ({
+    task, live: active(task), time: task.events.at(-1)?.time || task.time
+  })).sort((a, b) => b.live - a.live || Date.parse(b.time) - Date.parse(a.time));
+  for (const item of ordered) {
+    const key = sessionKey(item.task);
+    if (!sessions.has(key)) sessions.set(key, item);
   }
-  for (const row of rows) {
-    const {task} = row;
-    seen.add(task.id);
-    const project = task.project_id || task.project || task.workspace || "";
-    const label = task.project || task.workspace?.split(/[\\/]/).filter(Boolean).pop() || "未标记项目";
-    let parent = groupFor(root, JSON.stringify([project]), label, row);
-    // Legacy rounds without an ID are independent tasks, never one shared session.
-    if (task.session_id) {
-      parent = groupFor(parent, JSON.stringify([project, task.session_id]), "会话 " + shortSession(task.session_id), row);
+  const live = [...sessions.values()].filter(item => item.live).length;
+  taskText($("count-all"), sessions.size + " 个会话");
+  taskText($("count-active"), live + " 个会话");
+  taskText($("count-past"), (sessions.size - live) + " 个会话");
+
+  const root = {box: $("cards")}, projects = new Set(), seen = new Set();
+  for (const [key, item] of sessions) {
+    if (filter !== "all" && (filter === "active") !== item.live) continue;
+    const {task, time} = item;
+    const project = task.project_id || task.project || "";
+    if (!taskGroups.has(project)) taskGroups.set(project, makeProjectGroup());
+    const group = taskGroups.get(project);
+    if (!projects.has(project)) {
+      projects.add(project);
+      placeTask(root, group.box);
+      group.last = group.head;
+      group.total = 0;
+      taskText(group.name, task.project || "未标记项目");
+      group.name.title = group.name.textContent;
     }
-    let card = cards.get(task.id);
-    if (!card) {
-      const box = element("details");
-      box.open = row.live && row === rows[0];
-      box.dataset.taskId = task.id;
-      const head = element("summary");
-      const meta = element("div", "meta");
-      const badge = element("span", "state");
-      meta.append(badge);
-      if (state.mode !== "demo") meta.append(element("span", "task-level", levels[task.permission]));
-      meta.append(timestamp(task.time));
-      head.append(meta, element("strong", "", task.title));
-      if (task.profile) {
-        const note = element("small", "task-profile", task.profile.name + " · ");
-        const details = describeProfile(task.profile) +
-          (task.session_id ? " · 会话 " + shortSession(task.session_id) : "");
-        note.append(element("span", "brief", task.profile.model || "默认模型"),
-                    element("span", "expanded", details));
-        note.title = task.profile.name + " · " + details;
-        head.append(note);
-      }
-      const detail = element("div", "detail");
-      box.append(head, detail);
-      card = {box, detail, badge, events: 0, status: null, result: null};
-      cards.set(task.id, card);
+    group.total++;
+    seen.add(key);
+    if (!sessionRows.has(key)) sessionRows.set(key, makeSessionRow());
+    const row = sessionRows.get(key);
+    row.task = task;
+    placeTask(group, row.box);
+    row.box.className = "task-session " + taskClass(task);
+    taskText(row.title, sessionTitle(task));
+    row.link.title = row.title.textContent;
+    row.edit.hidden = !task.session_key;
+    row.edit.setAttribute("aria-label", "重命名会话 " + row.title.textContent);
+    taskText(row.badge, roundStages[task.status] || taskLabel(task));
+    taskText(row.rounds, [(task.session_count || 1) + " 轮", codexLabel(task)].filter(Boolean).join(" · "));
+    if (row.time !== time) {
+      row.meta.querySelector("time")?.remove();
+      row.meta.append(timestamp(time));
+      row.time = time;
     }
-    const {box, badge, detail} = card;
-    placeTask(parent, box);
-    box.hidden = !row.visible;
-    card.task = task;
-    if (task.can_steer && !card.steer) {
-      card.steer = element("button", "resume steer", "补充指令");
-      card.steer.type = "button";
-      card.steer.onclick = () => composeFollowup(card.task);
-      detail.insertBefore(card.steer, card.cancel || null);
+  }
+  for (const [key, row] of sessionRows) {
+    if (!seen.has(key)) {
+      row.box.remove();
+      sessionRows.delete(key);
     }
-    if (!task.can_steer && card.steer) {
-      card.steer.remove();
-      card.steer = null;
+  }
+  for (const [key, group] of taskGroups) {
+    if (!projects.has(key)) {
+      group.box.remove();
+      taskGroups.delete(key);
+    } else taskText(group.count, group.total + " 个会话");
+  }
+  $("empty").hidden = !!seen.size;
+  taskText($("empty").querySelector("h3"),
+    {all:"暂无后台任务", active:"暂无进行中的会话", past:"暂无已结束的会话"}[filter]);
+  $("empty").querySelector("p").hidden = filter !== "all";
+}
+
+function makeTurnCard(task, open) {
+  const box = element("details"), head = element("summary");
+  box.open = open;
+  box.dataset.taskId = task.id;
+  const meta = element("div", "meta");
+  const number = element("span", "turn-number"), badge = element("span", "state");
+  meta.append(number, badge, timestamp(task.time));
+  head.append(meta, element("strong", "", task.title));
+  const profile = task.profile;
+  const permission = state.mode !== "demo" ? levels[task.permission] : "";
+  if (permission || profile) {
+    const note = element("small", "task-profile", [codexLabel(task), permission, profile?.name].filter(Boolean).join(" · "));
+    if (profile) {
+      note.append(element("span", "brief", " · " + (profile.model || "默认模型")),
+                  element("span", "expanded", " · " + describeProfile(profile)));
     }
-    if (task.resumable && !card.resume) {
-      card.resume = element("button", "resume", "继续此会话");
-      card.resume.type = "button";
-      card.resume.onclick = () => {
-        if (sending) return;
-        resumeTask = card.task;
-        selectRoute("delegate");
-        showTasks(false);
-      };
-      detail.append(card.resume);
+    head.append(note);
+  }
+  const phase = element("span", "turn-stage");
+  head.append(phase);
+  const detail = element("div", "detail"), controls = element("div", "turn-controls");
+  detail.append(controls);
+  box.append(head, detail);
+  return {box, detail, controls, phase, number, badge, events: 0};
+}
+
+function updateTurn(card, task, number) {
+  const {box, detail, controls, phase} = card;
+  card.task = task;
+  taskText(card.number, "第 " + number + " 轮");
+  phase.hidden = !active(task);
+  if (!phase.hidden) {
+    const elapsed = Math.max(0, Math.floor((Date.now() - Date.parse(task.time)) / 1000)) || 0;
+    const age = elapsed >= 60 ? Math.floor(elapsed / 60) + " 分 " + elapsed % 60 + " 秒" : elapsed + " 秒";
+    const label = task.status === "running" ? stages[task.stage] || "执行中" : states[task.status];
+    taskText(phase, label + " · 已用 " + age);
+    phase.title = task.stage_summary || label;
+  }
+  if (task.can_steer && !card.steer) {
+    card.steer = element("button", "resume steer", "补充指令");
+    card.steer.onclick = () => composeFollowup(card.task);
+    controls.prepend(card.steer);
+  }
+  if (!task.can_steer && card.steer) {
+    card.steer.remove();
+    card.steer = null;
+  }
+  if (card.status === task.status && card.events === task.events.length) return;
+  box.className = "task " + taskClass(task);
+  taskText(card.badge, taskLabel(task));
+  for (const item of task.events.slice(card.events)) {
+    if (item.stage === "delivery" && item.text.startsWith("Dot 最终汇报\n")) {
+      const report = element("div", "result dot-report");
+      report.append(element("h3", "", "Dot 最终汇报"), reportBody(item.text.slice("Dot 最终汇报\n".length)));
+      controls.after(report);
+      continue;
     }
-    if (!task.resumable && card.resume) {
-      card.resume.remove();
-      card.resume = null;
+    const step = element("div", "step"), title = element("h3", "", stages[item.stage] || item.stage);
+    title.append(timestamp(item.time));
+    step.append(title, element("p", "", item.text));
+    detail.insertBefore(step, card.result || null);
+  }
+  card.status = task.status;
+  card.events = task.events.length;
+  if (cancellable(task)) {
+    if (!card.cancel) {
+      card.cancel = element("button", "cancel", "取消任务");
+      card.cancel.onclick = () => cancelTask(task.id, card.cancel);
+      controls.append(card.cancel);
     }
-    if (card.status === task.status && card.events === task.events.length) continue;
-    box.className = "task " + task.status;
-    badge.textContent = states[task.status] || task.status;
-    for (const item of task.events.slice(card.events)) {
-      if (item.stage === "delivery" && item.text.startsWith("Dot 最终汇报\n")) {
-        const report = element("div", "result dot-report");
-        report.append(element("h3", "", "Dot 最终汇报"), reportBody(item.text.slice("Dot 最终汇报\n".length)));
-        detail.prepend(report);
-        continue;
-      }
-      const step = element("div", "step");
-      const title = element("h3", "", stages[item.stage] || item.stage);
-      title.append(timestamp(item.time));
-      step.append(title, element("p", "", item.text));
-      detail.insertBefore(step, card.steer || card.cancel || card.result || card.resume || null);
+  } else {
+    card.cancel?.remove();
+    card.cancel = null;
+    if (task.result && !card.result) {
+      const result = element("div", "result");
+      const report = ["reporting", "undelivered", "done"].includes(task.status) ||
+        ["partial", "blocked", "failed"].includes(task.outcome);
+      result.append(element("h3", "", task.outcome === "answered" ? "普通 Codex 回复" :
+                       report ? "本地执行报告" : "任务说明"),
+                    report ? reportBody(task.result) : element("p", "", task.result));
+      card.result = result;
+      detail.append(result);
     }
-    card.status = task.status;
-    card.events = task.events.length;
-    if (cancellable(task)) {
-      if (!card.cancel) {
-        card.cancel = element("button", "cancel", "取消任务");
-        card.cancel.onclick = () => cancelTask(task.id, card.cancel);
-        detail.append(card.cancel);
-      }
-    } else {
-      card.cancel?.remove();
-      card.cancel = null;
-      if (task.result && !card.result) {
-        const result = element("div", "result");
-        const report = ["reporting", "undelivered", "done"].includes(task.status);
-        result.append(element("h3", "", report ? "本地执行报告" : "任务说明"),
-                      report ? reportBody(task.result) : element("p", "", task.result));
-        card.result = result;
-        detail.insertBefore(result, card.resume || null);
-      }
-    }
+  }
+}
+
+const directChat = setupDirectChat();
+
+function renderSessionDetail() {
+  // Render recent rounds immediately. Only the matching selection can supply older history.
+  const loaded = state.session_key === selectedSessionKey;
+  const tasks = loaded ? state.session_tasks : state.tasks.filter(t => sessionKey(t) === selectedSessionKey);
+  const unstarted = loaded && state.unstarted_session;
+  const task = tasks[0] || unstarted, count = task?.session_count || tasks.length;
+  taskText($("session-name"), task ? sessionTitle(task) : "未找到会话");
+  $("session-name").title = $("session-name").textContent;
+  $("session-rename").hidden = !task?.session_key || !!unstarted;
+  $("session-rename").onclick = task ? () => renameSession(task, $("session-rename")) : null;
+  taskText($("session-info"), task ? ["共 " + count + " 轮", task.project,
+    task.session_id && shortSession(task.session_id)].filter(Boolean).join(" · ") : "");
+  $("session-info").title = $("session-info").textContent;
+  $("session-actions").hidden = !task?.session_id;
+  $("resume-dot").hidden = !task?.resumable;
+  $("resume-dot").onclick = () => {
+    if (sending || !task?.resumable) return;
+    resumeTask = task;
+    selectRoute("delegate");
+    showTasks(false);
+  };
+  directChat.sync(tasks, loaded, unstarted);
+  const notice = !task ? "此会话暂不可用，请返回列表。" :
+    unstarted ? "此会话还没有 Conductor 记录。" :
+    !loaded && tasks.length < count ? "正在加载更早的轮次…" : "";
+  $("session-notice").hidden = !notice;
+  taskText($("session-notice"), notice);
+  const root = {box: $("session-rounds")}, seen = new Set();
+  for (const [i, turn] of tasks.entries()) {
+    seen.add(turn.id);
+    if (!cards.has(turn.id)) cards.set(turn.id, makeTurnCard(turn, i === 0));
+    const card = cards.get(turn.id);
+    placeTask(root, card.box);
+    updateTurn(card, turn, count - i);
   }
   for (const [id, card] of cards) {
     if (!seen.has(id)) {
@@ -703,36 +792,58 @@ function renderTasks() {
       cards.delete(id);
     }
   }
-  for (const [key, group] of taskGroups) {
-    if (!groups.has(key)) {
-      group.box.remove();
-      taskGroups.delete(key);
-      continue;
-    }
-    group.count.classList.toggle("live", group.live > 0);
-    const stage = group.preview ? roundStages[group.status] || states[group.status] :
-      group.live ? "进行中 " + group.live : "";
-    taskText(group.count, (stage ? stage + " · " : "") + group.total + " 轮");
-  }
-  $("empty").hidden = rows.some(row => row.visible);
-  $("empty").querySelector("h3").textContent =
-    {all:"暂无后台任务", active:"暂无进行中的任务", past:"暂无已结束的任务"}[filter];
-  $("empty").querySelector("p").hidden = filter !== "all";
 }
 
-function focusTask(taskId) {
-  const card = cards.get(taskId);
-  if (!card) return false;
-  if (card.box.hidden) changeFilter("all");
-  if (narrow.matches) showTasks(true);
-  for (let node = card.box; node?.tagName === "DETAILS"; node = node.parentElement) node.open = true;
-  const head = card.box.querySelector("summary");
-  head.focus({preventScroll: true});
-  head.scrollIntoView({block: "center"});
-  return true;
+function renderTasks() {
+  const current = state.tasks.filter(active).length;
+  taskText($("count"), "进行中 " + current + " 轮");
+  $("count").title = Object.entries(roundStages).map(([status, label]) =>
+    label + " " + state.tasks.filter(task => task.status === status).length).join(" · ");
+  taskText($("active-count"), current || "");
+  if (selectedSessionKey) renderSessionDetail();
+  else renderSessionList();
 }
+
+function setTaskSession(key) {
+  if (!selectedSessionKey) taskListScroll = $("task-stream").scrollTop;
+  const previous = selectedSessionKey;
+  selectedSessionKey = key;
+  $("tasks").classList.toggle("viewing-session", !!key);
+  $("tasks").setAttribute("aria-labelledby", key ? "session-name" : "tasks-title");
+  $("session-filter").hidden = $("task-stream").hidden = !!key;
+  $("session-back").hidden = $("session-panel").hidden = !key;
+  cards.clear();
+  $("session-rounds").replaceChildren();
+  renderTasks();
+  if (key) {
+    $("session-stream").scrollTop = 0;
+    $("session-back").focus({preventScroll: true});
+  } else {
+    $("task-stream").scrollTop = taskListScroll;
+    const target = sessionRows.get(previous)?.link || $("session-filter").querySelector('[aria-pressed="true"]');
+    target.focus({preventScroll: true});
+  }
+  return refresh();
+}
+
+async function openDirectSession(key) {
+  if (!key || sending) return;
+  if (narrow.matches) showTasks(true);
+  if (selectedSessionKey !== key) await setTaskSession(key);
+  if (selectedSessionKey === key && !$("session-actions").hidden) $("open-direct").click();
+}
+
+$("resume-direct").onclick = () => openDirectSession(resumeTask?.session_key);
+
+function openTaskSession(task) {
+  if (narrow.matches) showTasks(true);
+  if (selectedSessionKey !== sessionKey(task)) setTaskSession(sessionKey(task));
+}
+
+$("session-back").onclick = () => setTaskSession("");
 
 function changeFilter(value) {
+  if (selectedSessionKey) return;
   filter = value;
   for (const button of document.querySelectorAll("[data-filter]")) {
     button.setAttribute("aria-pressed", button.dataset.filter === filter);
@@ -772,6 +883,7 @@ async function refresh(wait = false) {
     online = false;
     connection.className = "offline";
     connection.textContent = "服务断开";
+    directChat.controls();
   } finally {
     if (serial === requestSerial) {
       updateControls();
@@ -882,7 +994,7 @@ $("composer").onsubmit = async event => {
   showError("");
   try {
     const body = {text, permission: state.permission, revision: state.profiles?.revision || "initial"};
-    if (target?.direct) {
+    if (target?.steerOnly) {
       // Keep the same receipt after a connection error, until the draft changes.
       if (target.draft !== text) {
         target.receipt = crypto.randomUUID();
@@ -917,7 +1029,7 @@ $("composer").onsubmit = async event => {
 let nextPrepare = 0;
 input.oninput = () => {
   updateControls();
-  if (online && state?.remote && !resumeTask?.direct && !state.remote.slack?.active && input.value && performance.now() >= nextPrepare) {
+  if (online && state?.remote && !resumeTask?.steerOnly && !state.remote.slack?.active && input.value && performance.now() >= nextPrepare) {
     nextPrepare = performance.now() + 15000;
     // The empty hint only warms DNS. Never send a draft or wait for it on submit.
     api("prepare", {}).catch(() => {});
@@ -959,8 +1071,10 @@ $("mobile-tasks").onclick = () => showTasks(!document.body.classList.contains("s
 $("close-tasks").onclick = () => showTasks(false);
 narrow.onchange = () => showTasks(false);
 document.addEventListener("keydown", event => {
-  if (event.key === "Escape" && !document.querySelector("dialog[open]") && document.body.classList.contains("show-tasks")) {
-    showTasks(false);
-  }
+  if (event.key !== "Escape" || event.defaultPrevented || event.isComposing ||
+      document.querySelector("dialog[open], :popover-open")) return;
+  const tasksOpen = document.body.classList.contains("show-tasks");
+  if (selectedSessionKey && (!narrow.matches || tasksOpen)) setTaskSession("");
+  else if (tasksOpen) showTasks(false);
 });
 refresh();

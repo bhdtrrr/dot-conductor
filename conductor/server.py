@@ -8,9 +8,12 @@ from pathlib import Path
 import secrets
 import threading
 
+from .limits import MESSAGE_CHARS
+
 _UI = Path(__file__).with_name("ui")
 _ASSETS = {"/": ("index.html", "text/html"), "/style.css": ("style.css", "text/css"),
            "/profiles.js": ("profiles.js", "text/javascript"),
+           "/direct.js": ("direct.js", "text/javascript"),
            "/history.js": ("history.js", "text/javascript"),
            "/display.js": ("display.js", "text/javascript"),
            "/appearance.js": ("appearance.js", "text/javascript"),
@@ -45,7 +48,8 @@ class Handler(BaseHTTPRequestHandler):
         pass  # The one-use entry URL must not reach logs.
 
     def _reply(self, status, payload, mime="application/json", headers=()):
-        data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+        data = payload if isinstance(payload, bytes) else json.dumps(
+            payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", mime + "; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
@@ -89,6 +93,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/state" and self.headers.get("X-Conductor") == "1":
             state = self.server.engine.state(
                 wait_revision=self.headers.get("X-Wait-Revision"),
+                session_key=self.headers.get("X-Conductor-Session"),
                 appearance_revision=self.headers.get("X-Appearance-Revision"))
             try:
                 return self._reply(200, state)
@@ -104,7 +109,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._reply(415, {"error": "仅支持 JSON"})
         try:
             n = int(self.headers.get("Content-Length", "0"))
-            max_size = {"/api/appearance": 160_000, "/api/history": 2_000_000}.get(self.path, 100_000)
+            if self.path in ("/api/direct", "/api/steer", "/api/ask", "/api/chat", "/api/goals"):
+                max_size = 12 * MESSAGE_CHARS + 4096  # JSON surrogate pairs plus request metadata
+            else:
+                max_size = {"/api/appearance": 160_000, "/api/history": 2_000_000}.get(self.path, 100_000)
             if not 0 < n <= max_size or self.headers.get("Transfer-Encoding"):
                 raise ValueError
             payload = json.loads(self.rfile.read(n).decode("utf-8"))
@@ -154,6 +162,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._reply(200, {"ok": True, "test": result})
             if self.path == "/api/history":
                 return self._reply(200, self.server.engine.history(payload))
+            if self.path == "/api/session-title":
+                return self._reply(200, self.server.engine.set_session_title(payload))
             if self.path == "/api/messages":
                 return self._reply(200, self.server.engine.message_page(payload.get("before", "")))
             if self.path == "/api/slack":
@@ -162,6 +172,10 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/api/steer":
                 from .steering import from_desktop
                 return self._reply(200, from_desktop(self.server.engine, payload))
+            if self.path == "/api/handoff":
+                return self._reply(200, self.server.engine.handoff(payload))
+            if self.path == "/api/direct":
+                return self._reply(202, self.server.engine.direct_chat(payload))
             if self.path == "/api/ask":
                 key = self.server.engine.ask(payload.get("text"), session_id=payload.get("session_id", ""),
                                              channel_revision=payload.get("channel_revision"),

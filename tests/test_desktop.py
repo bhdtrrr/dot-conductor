@@ -46,7 +46,7 @@ class DesktopTests(unittest.TestCase):
 
     def test_window_entry_and_assets(self):
         self.assertEqual(self.call(self.path_once, cookie='')[0], 403)
-        for path in ('/', '/app.js', '/display.js', '/profiles.js', '/history.js', '/style.css', '/icon.svg',
+        for path in ('/', '/app.js', '/display.js', '/profiles.js', '/direct.js', '/history.js', '/style.css', '/icon.svg',
                      '/appearance.js', '/appearance.css', '/motion.css'):
             code, headers, data = self.call(path)
             self.assertEqual(code, 200)
@@ -70,16 +70,56 @@ class DesktopTests(unittest.TestCase):
         for params in [{'cookie': ''}, {'Host': 'other.test'}, {'Origin': 'https://other.test'},
                        {'X-Conductor': '0'}]:
             self.assertEqual(self.call('/api/goals', {'text': 'unwanted'}, **params)[0], 403)
+            self.assertEqual(self.call('/api/direct', {'text': 'unwanted'}, **params)[0], 403)
             self.assertEqual(self.call('/api/steer', {'text': 'unwanted'}, **params)[0], 403)
+            self.assertEqual(self.call('/api/session-title', {'session_key': 'bad', 'title': 'x'}, **params)[0], 403)
             self.assertEqual(self.call('/api/history', {'action': 'list'}, **params)[0], 403)
             self.assertEqual(self.call('/api/messages', {'before': 'id'}, **params)[0], 403)
             self.assertEqual(self.call('/api/display', {'scale':'125', 'width':'440', 'height':'90'}, **params)[0], 403)
             self.assertEqual(self.call('/api/appearance', {'theme':'cute', 'avatar':''}, **params)[0], 403)
         self.assertEqual(self.call('/api/history', {'action': 'list'})[0], 400)
-        for bad in ([], {}, {'text': ' '}, {'text': 'x'*8001}, {'text': None}, {'text': '\ud800'}):
+        for bad in ([], {}, {'text': ' '}, {'text': 'x'*262145}, {'text': None}, {'text': '\ud800'}):
             self.assertEqual(self.call('/api/chat', bad)[0], 400)
         self.assertFalse(self.engine.state()['tasks'])
         self.assertFalse(self.engine.state()['messages'])
+
+    def test_session_title_is_local_persistent_and_resettable_for_legacy_tasks(self):
+        with self.engine.tx():
+            self.engine.db.executemany("INSERT INTO tasks(id,title,status) VALUES (?,?,'done')",
+                                       [("a", "first"), ("旧任务 2", "second")])
+        before = self.call("/api/state")[2]
+        first, second = before["tasks"]
+        self.assertNotEqual(first["session_key"], second["session_key"])
+        self.assertEqual(before["session_key"], "")
+        self.assertEqual(before["session_tasks"], [])
+        key = first["session_key"]
+        self.assertTrue(key.isascii())
+        headers = {"X-Conductor-Session": key}
+        self.assertEqual(self.call("/api/state", **headers)[2]["session_tasks"], [first])
+        invalid = self.call("/api/state", **{"X-Conductor-Session": "unknown"})[2]
+        self.assertEqual(invalid["session_key"], "")
+        self.assertEqual(invalid["session_tasks"], [])
+        body = dict(session_key=key, title="  自定义名称  ")
+        for item in [{}, dict(title="bad"), dict(session_key=key), body | dict(session_key="unknown"),
+                     body | dict(title="x" * 81), body | dict(title="a\nb"), body | dict(title="bad\x00"),
+                     body | dict(title=None), body | dict(scope="bad")]:
+            self.assertEqual(self.call("/api/session-title", item)[0], 400)
+        code, _, result = self.call("/api/session-title", body)
+        self.assertEqual(code, 200)
+        self.assertEqual(result["session_custom_title"], "自定义名称")
+        state = self.call("/api/state", **headers)[2]
+        self.assertGreater(state["state_revision"], before["state_revision"])
+        self.assertEqual(state["session_key"], key)
+        self.assertEqual(state["session_tasks"][0]["session_title"], "自定义名称")
+        self.assertEqual(state["tasks"][1], second)
+        self.assertEqual(state["tasks"][0]["title"], "second")
+        other = Engine(self.path)
+        try:
+            self.assertEqual(other.state(session_key=key)["session_tasks"], state["session_tasks"])
+        finally:
+            other.close()
+        self.assertEqual(self.call("/api/session-title", body | dict(title=""))[0], 200)
+        self.assertEqual(self.call("/api/state", **headers)[2]["session_tasks"], [first])
 
     def test_appearance_persists_without_polling_the_whole_image(self):
         def chunk(name, content):
@@ -198,9 +238,47 @@ class DesktopTests(unittest.TestCase):
                                                        revision="initial"))[0], 400)
             self.assertFalse(e.bridge.sent)
 
+    def test_desktop_only_direct_chat(self):
+        from tests.test_online import Bridge
+        from uuid import uuid4
+        thread = str(uuid4())
+        def runner(goal, emit, cancel, **options):
+            emit("thread", thread)
+            return "reply to " + ("first" if "dot_context" in goal else goal)
+        e = Engine(self.path.with_suffix(".live"), mode="live", workspace=str(self.path.parent),
+                   bridge=Bridge(), delegation=True, runner=runner)
+        self.srv.engine = e
+        self.addCleanup(e.close)
+        e.delegate("first", "seed-task", context="private Dot instructions")
+        with e.changed:
+            self.assertTrue(e.changed.wait_for(lambda: not e.cancels, timeout=4))
+        task, = self.call("/api/state")[2]["tasks"]
+        request = dict(task=task["id"], session_key=task["session_key"])
+        self.assertEqual(self.call("/api/handoff", request, cookie="")[0], 403)
+        self.assertEqual(self.call("/api/handoff", request | {"session_key": "wrong"})[0], 400)
+        self.assertEqual(self.call("/api/handoff", request)[2],
+                         {"context": "private Dot instructions", "recovered": False})
+        data = dict(id=uuid4().hex, session_key=task["session_key"], parent=task["id"],
+                    text="chat", permission="read", revision="initial")
+        self.assertEqual(self.call("/api/direct", data, cookie="")[0], 403)
+        self.assertEqual(self.call("/api/direct", data | dict(parent=""))[0], 400)
+        status, _, receipt = self.call("/api/direct", data)
+        self.assertEqual(status, 202)
+        self.assertTrue(self.call("/api/direct", data)[2]["duplicate"])
+        e.pool.shutdown(wait=True)
+        messages = self.call("/api/state", **{"X-Conductor-Session":task["session_key"]})[2]
+        latest, first = messages["session_tasks"]
+        self.assertEqual((latest["id"], latest["result"]), (receipt["id"], "reply to chat"))
+        self.assertEqual(first["id"], task["id"])
+        self.assertEqual(first["handoff"], {"origin": "dot", "background": "saved"})
+        self.assertNotIn("private Dot instructions", str(messages))
+        self.assertNotIn("handoff", latest)
+        self.assertEqual(self.call("/api/handoff", request | {"task": receipt["id"]})[0], 400)
+        self.assertNotIn("reply to chat", str(messages["messages"]))
+
     def test_authenticated_unified_composer(self):
         from tests.test_online import Bridge
-        data = dict(text="one message", permission="read", revision="initial")
+        data = dict(text="长消息"*30000, permission="read", revision="initial")
         self.assertEqual(self.call("/api/ask", data)[0], 400)
         e = Engine(self.path.with_suffix(".live"), mode="live", workspace=str(self.path.parent),
                    bridge=Bridge(), delegation=True, runner=Mock(return_value="verified"))

@@ -53,7 +53,7 @@ class BridgeEngineTest(unittest.TestCase):
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
         self.calls = []
-        self.report = "验证报告" + "测" * 2100 + "不应分享的尾部"
+        self.report = "验证报告" + "测" * 2100 + "完整报告的尾部"
 
     def start(self, share=None, hold=None, failure=False, **options):
         def runner(goal, emit, cancel, **options):
@@ -117,8 +117,8 @@ class BridgeEngineTest(unittest.TestCase):
         report_id, payload = self.receive("report", key)
         self.assertIn("验证报告", payload)
         self.assertIn("检查并发", payload)
-        self.assertIn("已截断", payload)
-        self.assertNotIn("不应分享的尾部", payload)
+        self.assertIn(self.report, payload)
+        self.assertIn("本地校验", payload)
         self.deliver(("progress", report_id, "准备汇报"), ("reply", goal, "重复的回复"))
         self.expect_ack(4, 5, 6)
         self.assertEqual(engine.state()["tasks"][0]["status"], "reporting")
@@ -136,6 +136,39 @@ class BridgeEngineTest(unittest.TestCase):
         self.assertNotIn("共享服务必须串行", [m["text"] for m in state["messages"]])
         self.assertEqual([m["text"] for m in state["messages"] if m["kind"] == "report"], ["报告已收到"])
         self.assertNotIn("重复的汇报", [m["text"] for m in state["messages"]])
+
+    def test_standalone_oversized_report_is_kept_local_with_actionable_reason(self):
+        self.report = "正文" * 50000
+        engine = self.start()
+        self.addCleanup(engine.close)
+        key = engine.submit("长报告", goal=True)
+        goal, _ = self.receive("goal", key)
+        self.deliver(("reply", goal, "ok"))
+        with engine.changed:
+            self.assertTrue(engine.changed.wait_for(
+                lambda: engine.state()["tasks"][0]["status"] == "undelivered", 5))
+        state = engine.state()
+        self.assertEqual(state["tasks"][0]["result"], self.report)
+        self.assertIn("常驻客户端分页", state["messages"][-1]["text"])
+        self.assertEqual(len(self.srv.sent), 1)
+
+    def test_large_report_keeps_one_request_and_can_be_reconstructed(self):
+        self.report = "A" * 19000 + "结束标记"
+        engine = self.start()
+        self.addCleanup(engine.close)
+        key = engine.submit("长报告", goal=True)
+        goal, _ = self.receive("goal", key)
+        self.deliver(("reply", goal, "ok"))
+        request, text = self.receive("report", key)
+        self.assertLessEqual(len(text), 16000)
+        self.assertIn("get_message", text)
+        whole = text + self.srv.sent[-1][1]["metadata"]["report_tail"]
+        self.assertIn(self.report, whole)
+        self.assertIn("本地校验", whole)
+        self.deliver(("reply", request, "一次回执"))
+        self.expect_ack(1, 2)
+        self.assertEqual(len(self.srv.sent), 2)
+        self.assertEqual(engine.state()["tasks"][0]["status"], "done")
 
     def wait_status(self, engine, expected):
         deadline = time.monotonic() + 5

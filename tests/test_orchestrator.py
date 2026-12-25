@@ -57,6 +57,24 @@ class OrchestratorTests(unittest.TestCase):
                     self.assertIn('memories.extract_model="model-a"', args)
                     self.assertIn("memories.max_rollouts_per_startup=0", args)
 
+    def test_standard_keeps_sandbox_and_skips_owner_and_schema(self):
+        with patch.object(o, "_process", return_value=b"hello\nanswer") as invoke:
+            result = o.run_goal("simple", self.emit, self.cancel, mode="live",
+                                workspace=self.workspace, codex_mode="standard", repo_only=True)
+            self.assertEqual(result, "hello\nanswer")
+            argv, prompt = invoke.call_args.args[:2]
+            self.assertIn("--no-subagents", argv)
+            self.assertNotIn("--subagents", argv)
+            self.assertNotIn("passed", prompt)
+            self.assertNotIn("主 Agent", prompt)
+            self.assertIn(o.ACCESS["read"], prompt)
+            self.assertIn("mcp_servers.repo", str(argv))
+            self.assertFalse(invoke.call_args.kwargs["structured"])
+            invoke.return_value = b" "
+            with self.assertRaisesRegex(RuntimeError, "未返回正文"):
+                o.run_goal("simple", self.emit, self.cancel, mode="live",
+                           workspace=self.workspace, codex_mode="standard")
+
     def test_one_owner_can_finish_without_workers(self):
         with patch.object(o, "_process", return_value=answer()) as cli:
             self.assertEqual(self.live(), "已修订报告")
@@ -70,7 +88,7 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("--model") + 1], "test-model")
         self.assertEqual(argv[argv.index("--effort") + 1], "high")
         for flag in ("--subagents", "--json", "--ephemeral", "--ignore-user-config",
-                     "agents.max_depth=1", "agents.max_threads=2", "approval_policy=never"):
+                     "agents.max_depth=4", "agents.max_threads=16", "approval_policy=never"):
             self.assertIn(flag, argv)
         self.assertEqual([stage for stage, _ in self.events], ["plan", "review"])
 
@@ -90,6 +108,13 @@ class OrchestratorTests(unittest.TestCase):
                 argv, prompt = cli.call_args.args[:2]
                 self.assertEqual(argv[argv.index("--sandbox")+1], sandbox)
                 self.assertEqual(argv[argv.index("--web-search")+1], search)
+                if permission == "full":
+                    self.assertIn("approval_policy=on-request", argv)
+                    self.assertNotIn("approval_policy=never", argv)
+                    self.assertEqual(argv[argv.index("--approvals-reviewer")+1], "auto_review")
+                else:
+                    self.assertIn("approval_policy=never", argv)
+                    self.assertNotIn("--approvals-reviewer", argv)
                 self.assertNotIn("只读当前仓库", prompt)
                 self.assertIn(o.ACCESS[permission], prompt)
         for opts in (dict(permission="full", repo_only=True), dict(permission="--config")):
@@ -126,6 +151,25 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(sum(s == "delegate" for s, _ in self.events), 3)
         self.assertNotIn("secret", str(self.events))
 
+    def test_elapsed_time_does_not_interrupt_a_live_turn(self):
+        # Advance only the orchestrator clock, leaving RPC and process clocks alone.
+        session = o.Session(Path(self.workspace), "12345678-abcd-1234-abcd-123456789012")
+        for mode, direct in (("orchestrated", False), ("standard", False), ("standard", True)):
+            with self.subTest(mode=mode, direct=direct), patch.object(o, "time") as clock:
+                clock.monotonic.return_value = 0
+
+                def process(argv, prompt, workspace, check, emit, **options):
+                    for seconds in (1799, 1800, 1801, 86400):
+                        clock.monotonic.return_value = seconds
+                        check()
+                    return (answer() if options["structured"] else "已修订报告").encode()
+
+                with patch.object(o, "_process", side_effect=process) as run:
+                    result = o.run_goal("test", self.emit, self.cancel, mode="live", workspace=self.workspace,
+                                        codex_mode=mode, direct=direct, session=session if direct else None)
+                    self.assertEqual(result, "已修订报告")
+                    run.assert_called_once()
+
     def test_cancel_and_invalid_workspace_before_launch(self):
         with patch.object(o, "_process") as f:
             with self.assertRaises(RuntimeError):
@@ -147,7 +191,7 @@ import sys, os, json, time
 from pathlib import Path
 assert not {'DOT_BRIDGE_TOKEN','OPENAI_API_KEY'} & os.environ.keys()
 assert sys.argv[-1] == '-'
-assert set(json.loads(Path(sys.argv[sys.argv.index('--output-schema')+1]).read_text())['required']) == {'passed','review','rework','result'}
+assert set(json.loads(Path(sys.argv[sys.argv.index('--output-schema')+1]).read_text())['required']) == {'passed','review','rework','result','outcome'}
 Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_bytes(sys.stdin.buffer.read())
 print('{"type":"turn.', end='', flush=True)
 time.sleep(0.2)
@@ -164,25 +208,37 @@ print('completed"}', end='', flush=True)
     def test_incomplete_failed_or_oversized_output_is_rejected(self):
         for program in ["pass", "print('{\"type\":\"turn.failed\"}')",
                         "print('{\"type\":\"turn.completed\"}')",
-                        "import sys;open(sys.argv[-2],'w').write('x'*60000)"]:
+                        "import sys;open(sys.argv[-2],'w').write('x'*5_000_000)"]:
             with self.subTest(program=program), self.assertRaises(RuntimeError):
                 self.invoke(program)
-        with patch.object(o, "MAX_STREAM", 20), self.assertRaisesRegex(RuntimeError, "超出"):
+        with patch.object(o, "EVENT_BYTES", 20), self.assertRaisesRegex(RuntimeError, "超出"):
             self.invoke("print('x'*30)")
 
-    def test_interrupt_and_timeout_stop_silent_process(self):
-        start = time.monotonic()
-        def check():
-            if time.monotonic() - start > 0.2:
-                raise InterruptedError
+    def test_exec_drains_long_trace_and_large_final_answer(self):
+        result = self.invoke("""
+import json,sys
+line=json.dumps({"type":"delta", "text":"x"*200000})
+for i in range(100):
+    print(line)
+with open(sys.argv[-2], 'wb') as f:
+    f.write(b'z'*512000)
+print('{"type":"turn.completed"}')
+""")
+        self.assertEqual(result, b'z'*512000)
 
-        with self.assertRaises(InterruptedError):
-            self.invoke("import time; time.sleep(15)", check)
-        with patch.object(o, "GOAL_TIMEOUT", 0.2), patch.object(
-                o, "_command", return_value=[sys.executable, "-I", "-c", "import time;time.sleep(15)"]):
-            with self.assertRaisesRegex(RuntimeError, "超时"):
-                o.run_goal("test", lambda *_: None, threading.Event(),
-                           mode="live", workspace=str(Path.cwd()))
+    def test_manual_cancel_stops_silent_process(self):
+        start = time.monotonic()
+        cancel = threading.Event()
+        timer = threading.Timer(0.3, cancel.set)
+        command = [sys.executable, "-I", "-c", "import time; time.sleep(15)"]
+        with patch.object(o, "_command", return_value=command):
+            timer.start()
+            try:
+                with self.assertRaises(InterruptedError):
+                    o.run_goal("test", lambda *_: None, cancel, mode="live", workspace=str(Path.cwd()))
+            finally:
+                timer.cancel()
+                timer.join()
         self.assertLess(time.monotonic() - start, 12)
 
     def test_nonzero_exit_overrides_completed_turn_and_valid_verdict(self):

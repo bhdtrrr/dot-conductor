@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 import time
 
+from .limits import MESSAGE_CHARS
 from .progress import require_access
 
 
@@ -28,7 +29,7 @@ def can_steer(engine, key):
             or key not in engine.cancels or engine.cancels[key].is_set()):
         return False
     turn = engine._turn(key)
-    if not turn or turn["status"] != "running" or turn["permission"] != engine.permission:
+    if not turn or turn["direct"] or turn["status"] != "running" or turn["permission"] != engine.permission:
         return False
     if turn["session"].startswith("local-") and not engine._grant(turn["session"]):
         return False
@@ -43,8 +44,8 @@ def from_desktop(engine, data):
     text = data.get("text", "")
     if not re.fullmatch(r"[a-f0-9-]{32,36}", nonce):
         raise ValueError("补充指令编号无效。")
-    if not text.strip() or len(text) > 8000 or "\x00" in text:
-        raise ValueError("请输入 1 到 8000 个字符。")
+    if not text.strip() or len(text) > MESSAGE_CHARS or "\x00" in text:
+        raise ValueError(f"请输入 1 到 {MESSAGE_CHARS:,} 个字符。")
     return _deliver(engine, data.get("task_id"), "local/" + nonce, text=text.strip(),
                     permission=data.get("permission"), revision=data.get("revision"))
 

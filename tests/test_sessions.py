@@ -47,6 +47,214 @@ class Sessions(TestCase):
             time.sleep(.02)
         self.fail("missing inquiry")
 
+    def direct_target(self, e, text="private follow-up"):
+        with e.changed:
+            self.assertTrue(e.changed.wait_for(lambda: not e.cancels, timeout=4))
+            task = e.state()["tasks"][0]
+            return dict(id=uuid4().hex, text=text, session_key=task["session_key"], parent=task["id"],
+                        revision=e.profiles.revision, permission=e.permission)
+
+    def test_local_chat_is_idempotent_and_keeps_dot_history_and_mode(self):
+        from conductor.progress import get_agent_progress, list_active_agents
+        with closing(self.open()) as e:
+            first = e.delegate("start", "direct-initial")
+            data = self.direct_target(e)
+            with e.changed:
+                self.assertTrue(e.changed.wait_for(lambda: e.db.execute(
+                    "SELECT 1 FROM pending WHERE kind='report'").fetchone(), timeout=4))
+            e._receive(dict(id="delivered", request_id="request-report-" + first["task_id"],
+                            kind="reply", text="reported"))
+            history, public = e.state()["messages"], e.sessions()
+            with ThreadPoolExecutor(3) as pool:
+                receipts = list(pool.map(e.direct_chat, [data]*3))
+            self.assertEqual(sum(not r["duplicate"] for r in receipts), 1)
+            key = receipts[0]["id"]
+            target = self.direct_target(e, "another follow-up")
+            self.assertEqual(target["parent"], key)
+            self.assertTrue(e.direct_chat(data)["duplicate"])
+            for replacement in (dict(id=uuid4().hex), dict(text="changed"), dict(parent=key)):
+                with self.assertRaises(ValueError):
+                    e.direct_chat(data | replacement)
+            self.assertEqual(e.sessions(), public)
+            self.assertEqual(list_active_agents(e)["agents"], [])
+            with self.assertRaises(ValueError):
+                get_agent_progress(e, key)
+            self.assertEqual(e.state()["messages"], history)
+            self.assertEqual(len(e.bridge.sent), 1)
+            self.assertNotIn("private follow-up", str(e.bridge.sent))
+            turn, original = e.state(session_key=data["session_key"])["session_tasks"]
+            self.assertTrue(turn["direct"] and not original["direct"])
+            self.assertEqual((turn["status"], turn["outcome"], turn["codex_mode"], turn["result"]),
+                             ("done", "answered", "standard", "checked"))
+            self.assertEqual(self.calls, [("start", ""), ("private follow-up", self.thread)])
+        with closing(self.open("other-owner")) as e:
+            with self.assertRaises(ValueError):
+                e.direct_chat(target)
+        with closing(self.open()) as e:
+            self.assertTrue(e.direct_chat(data)["duplicate"])
+            e.direct_chat(target)
+            self.direct_target(e)
+            self.assertEqual(e.state()["messages"], history)
+            self.assertEqual(e.sessions(), public)
+            self.assertFalse(e.bridge.sent)
+            resume = e.delegate("continue", "next-turn", session_id=first["session_id"])
+            self.assertEqual(resume["codex_mode"], "orchestrated")
+            self.direct_target(e)
+            self.assertEqual(self.calls[-2:], [("another follow-up", self.thread), ("continue", self.thread)])
+
+    def test_direct_refuses_stale_or_busy_and_never_forwards_failures(self):
+        from conductor.progress import list_active_agents
+        with closing(self.open()) as e:
+            first = e.delegate("start", "direct-initial")
+            data = self.direct_target(e)
+            for replacement in (dict(id="bad"), dict(text=" "), dict(text="x"*262145), dict(session_key=""),
+                                dict(parent=self.thread), dict(permission="full"), dict(revision="stale"),
+                                dict(thread=self.thread)):
+                with self.assertRaises(ValueError):
+                    e.direct_chat(data | replacement)
+            e.set_permission("workspace", previous="read")
+            with self.assertRaises(ValueError):
+                e.direct_chat(data | dict(permission="workspace"))
+            e.set_permission("read", previous="workspace")
+            entered, release = threading.Event(), threading.Event()
+            def slow(goal, emit, cancel, **options):
+                entered.set()
+                release.wait(4)
+                return "late answer"
+            e.runner = slow
+            key = e.direct_chat(data)["id"]
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertFalse(list_active_agents(e)["agents"])
+                self.assertFalse(e.sessions()["sessions"][0]["resumable"])
+                with self.assertRaises(ValueError):
+                    e.delegate("race", "race-turn", session_id=first["session_id"])
+                follow = data | dict(id=uuid4().hex, parent=key)
+                with self.assertRaises(ValueError):
+                    e.direct_chat(follow)
+                e.cancel(key)
+                with self.assertRaises(ValueError):
+                    e.direct_chat(follow)
+            finally:
+                release.set()
+            with e.changed:
+                self.assertTrue(e.changed.wait_for(lambda: not e.executing, timeout=3))
+            e.runner = mock.Mock(side_effect=o.ExecutionError("specific failure"))
+            e.direct_chat(follow)
+            self.direct_target(e)
+            failed, cancelled, _ = e.state()["tasks"]
+            self.assertEqual((failed["status"], failed["result"]), ("failed", "specific failure"))
+            self.assertEqual(cancelled["status"], "cancelled")
+            self.assertNotIn("dot", cancelled["result"].lower())
+            self.assertNotIn("specific failure", str(e.state()["messages"]))
+            self.assertNotIn("specific failure", str(e.bridge.sent))
+            self.assertFalse(e.db.execute("""SELECT 1 FROM direct_turns d WHERE EXISTS
+                (SELECT 1 FROM delivery_queue q WHERE d.task=q.task)
+                OR EXISTS (SELECT 1 FROM pending p WHERE d.task=p.task)""").fetchone())
+
+    def test_standard_start_resume_and_explicit_mode_switch(self):
+        with closing(self.open()) as e:
+            key, rid = self.ask(e, "check")
+            self.assertIn("codex_mode=standard", e.bridge.sent[0][1])
+            with self.assertRaises(ValueError):
+                e.start_request(rid, codex_mode="bogus")
+            result = e.start_request(rid, codex_mode="standard", acknowledgement="checking")
+            self.assertEqual(result["codex_mode"], "standard")
+            self.assertTrue(e.start_request(rid)["duplicate"])
+            with self.assertRaises(ValueError):
+                e.start_request(rid, codex_mode="orchestrated")
+            with e.changed:
+                self.assertTrue(e.changed.wait_for(lambda: e.db.execute(
+                    "SELECT 1 FROM pending WHERE kind='report'").fetchone(), timeout=4))
+            task, = e.state()["tasks"]
+            self.assertEqual((task["codex_mode"], task["outcome"]), ("standard", "answered"))
+            self.assertEqual(e.state()["messages"][-1]["outcome"], "answered")
+            self.assertEqual(e.sessions()["sessions"][0]["codex_mode"], "standard")
+            prompt = e.bridge.sent[-1][1]
+            self.assertIn("checked", prompt)
+            self.assertNotIn("passed=true", prompt)
+            self.assertNotIn("返工记录", prompt)
+            self.assertNotIn("验收通过", prompt)
+            e._receive(dict(id="reply", request_id="request-report-" + key, kind="reply", text="answer"))
+            self.assertEqual(e.state()["tasks"][0]["status"], "done")
+        with closing(self.open()) as e:
+            resume = e.delegate("continue", "second-turn", session_id=key)
+            self.assertEqual(resume["codex_mode"], "standard")
+            e.pool.shutdown(wait=True)
+            self.assertEqual(self.calls[-1][1], self.thread)
+        with closing(self.open()) as e:
+            result = e.delegate("verify", "third-turn", session_id=key, codex_mode="orchestrated")
+            self.assertEqual(result["codex_mode"], "orchestrated")
+            with self.assertRaises(ValueError):
+                e.delegate("verify", "third-turn", session_id=key, codex_mode="standard")
+            e.pool.shutdown(wait=True)
+            self.assertEqual([t["codex_mode"] for t in e.state()["tasks"]],
+                             ["orchestrated", "standard", "standard"])
+            self.assertEqual(self.calls[-1][1], self.thread)
+            self.assertEqual(len(self.calls), 3)
+
+    def test_direct_standard_access_checks_and_idempotency(self):
+        with closing(self.open()) as e:
+            for bad in ("", "open", 1):
+                with self.assertRaises(ValueError):
+                    e.delegate("x", "bad-choice", codex_mode=bad)
+            e.pause_delegation(True)
+            with self.assertRaises(ValueError):
+                e.delegate("x", "not-allowed", codex_mode="standard")
+            e.pause_delegation(False)
+            first = e.delegate("check", "one-attempt", codex_mode="standard")
+            same = e.delegate("check", "one-attempt")
+            self.assertEqual((same["task_id"], same["codex_mode"]), (first["task_id"], "standard"))
+            self.assertEqual(e.delegate("verify", "other-attempt")["codex_mode"], "orchestrated")
+            e.pool.shutdown(wait=True)
+            self.assertEqual(len(self.calls), 2)
+
+    def test_sidebar_uses_original_goal_and_all_turns_across_recent_window(self):
+        with closing(self.open()) as e:
+            initial = e.delegate("original\n  question", "test-initial")
+            e.pool.shutdown(wait=True)
+            first, = e.state()["tasks"]
+            self.assertEqual(first["session_title"], "original question")
+            key = first["session_key"]
+            self.assertEqual(first["session_count"], 1)
+            self.assertEqual(first["session_custom_title"], "")
+            e.set_session_title(dict(session_key=key, title="local name"))
+            with e.tx():
+                for i in range(70):
+                    task = uuid4().hex
+                    e.db.execute("INSERT INTO tasks(id,title,status) VALUES (?,?,'done')", (task, str(i)))
+                    e.db.execute("""INSERT INTO agent_turns(task,session,scope,config,thread)
+                                  VALUES (?,?,?,'test',?)""", (task, initial["session_id"],
+                                  e.permission_key, self.thread))
+                    e._event(task, "review", "checked")
+            state = e.state(session_key=key)
+            self.assertEqual(len(state["tasks"]), 61)  # initial report is still pending
+            self.assertEqual(len(state["session_tasks"]), 71)
+            self.assertEqual(state["session_tasks"][0]["title"], "69")
+            self.assertEqual(state["session_tasks"][0]["events"][0]["text"], "checked")
+            self.assertEqual(state["session_tasks"][-1]["id"], first["id"])
+            for row in state["session_tasks"]:
+                self.assertEqual(row["session_key"], key)
+                self.assertEqual(row["session_count"], 71)
+                self.assertEqual(row["session_default_title"], "original question")
+                self.assertEqual(row["session_title"], "local name")
+            self.assertNotIn("local name", str(e.sessions()))
+            self.assertNotIn("local name", str(e.bridge.sent))
+            with e.tx():
+                e.db.execute("UPDATE tasks SET status='done'")
+            reset = e.set_session_title(dict(session_key=key, title=""))
+            self.assertEqual(reset["session_title"], "original question")
+            self.assertEqual(len(e.state()["tasks"]), 60)
+            self.assertEqual(e.state()["tasks"][0]["session_title"], "original question")
+            e.set_session_title(dict(session_key=key, title="another local name"))
+        with closing(self.open("another-owner")) as e:
+            self.assertEqual(e.state(session_key=key)["session_tasks"], [])
+            self.assertNotIn("another local name", str(e.state()))
+            with self.assertRaises(ValueError):
+                e.set_session_title(dict(session_key=key, title="different owner"))
+        with closing(self.open()) as e:
+            self.assertEqual(e.state(session_key=key)["session_tasks"][0]["session_title"], "another local name")
+
     def test_dot_can_answer_or_clarify_without_a_task(self):
         with closing(self.open()) as e:
             key, req = self.ask(e)
@@ -94,6 +302,33 @@ class Sessions(TestCase):
             self.assertEqual(e.state()["remote"]["last_response"]["action"], "start")
             self.assertFalse(e.state()["remote"]["waiting"])
 
+    def test_desktop_handoff_is_local_scoped_and_idempotent(self):
+        context = "实际交给 Codex 的背景\n<img src=x>\n**仅本机**"
+        with closing(self.open()) as e:
+            key, req = self.ask(e, "我的原话")
+            e.start_request(req, context, acknowledgement="已接单")
+            self.assertTrue(e.start_request(req, "replacement")["duplicate"])
+            target = self.direct_target(e)
+            request = dict(task=key, session_key=target["session_key"])
+            state = e.state(session_key=target["session_key"])
+            first, = state["session_tasks"]
+            self.assertEqual(first["title"], "我的原话")
+            self.assertEqual(first["handoff"], dict(origin="desktop", background="saved"))
+            self.assertEqual(e.handoff(request), dict(context=context, recovered=False))
+            self.assertIn(context, json.loads(self.calls[0][0].split("\n", 1)[1])["dot_context"])
+            self.assertNotIn("实际交给", str((state, e.sessions(), e.bridge.sent)))
+            self.assertNotIn("replacement", str(e.handoff(request)))
+        with closing(self.open("other")) as e:
+            with self.assertRaises(ValueError):
+                e.handoff(request)
+        with closing(self.open()) as e:
+            self.assertEqual(e.handoff(request)["context"], context)
+            second = e.delegate("Dot 的目标", "dm-no-context")
+            req = dict(task=second["task_id"], session_key=self.direct_target(e)["session_key"])
+            self.assertEqual(e.handoff(req), dict(context="", recovered=False))
+            with self.assertRaises(ValueError):
+                e.handoff(req | dict(task=key))
+
     def test_acceptance_precedes_execution_and_delivery_and_is_not_a_prompt(self):
         with closing(self.open()) as e:
             key, req = self.ask(e, "compare")
@@ -105,7 +340,7 @@ class Sessions(TestCase):
                     raise RuntimeError("timeout")
                 return runner(*args, **kwargs)
             e.runner = blocked
-            ack = "已交给 Codex 对比，我会核对差异。"
+            ack = "已交给 Codex 对比，我会核对差异。" + "附注" * 150
             try:
                 with ThreadPoolExecutor(4) as pool:
                     results = list(pool.map(lambda _: e.start_request(
@@ -138,7 +373,7 @@ class Sessions(TestCase):
     def test_rejected_launch_does_not_confirm_or_consume_request(self):
         with closing(self.open()) as e:
             key, req = self.ask(e)
-            for bad in [None, "a" * 241, "bad\x00", "\ud800"]:
+            for bad in [None, "a" * 2049, "bad\x00", "\ud800"]:
                 with self.assertRaises(ValueError):
                     e.start_request(req, acknowledgement=bad)
             with self.assertRaises(ValueError):
@@ -246,10 +481,10 @@ class Sessions(TestCase):
 
     def test_routing_hint_preserves_large_escaped_messages(self):
         with closing(self.open()) as e:
-            text = '"' * 7900
+            text = '"' * 79000
             self.ask(e, text)
             payload = e.bridge.sent[0][1]
-            self.assertLessEqual(len(payload), 16000)
+            self.assertIn("routing", payload)
             self.assertEqual(json.loads(payload.split("\n", 1)[1])["message"], text)
             self.assertFalse(e.state()["tasks"])
 

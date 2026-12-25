@@ -69,8 +69,8 @@ def _entry(row, base):
     return item
 
 
-def read_index(thread=None):
-    """Only interactive top-level threads. Fail closed on incompatible schemas."""
+def _index_rows(thread, *, first_messages=False):
+    """Only interactive top-level threads. Never read a rollout for a sidebar title."""
     try:
         home = local_home()
         versions = [(int(m[1]), path) for path in home.glob("state_*.sqlite")
@@ -82,9 +82,14 @@ def read_index(thread=None):
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA query_only=ON")
             columns = {r[1] for r in db.execute("PRAGMA table_info(threads)")}
-            label = "coalesce(nullif(name,''),title)" if "name" in columns else "title"
-            query = f"""SELECT id,substr({label},1,240) label,cwd,updated_at,model_provider,rollout_path
-                        FROM threads WHERE archived=0 AND source IN ('vscode','cli','exec')"""
+            if first_messages:
+                if "first_user_message" not in columns:
+                    return []
+                fields = "id,substr(first_user_message,1,240) first_message"
+            else:
+                label = "coalesce(nullif(name,''),title)" if "name" in columns else "title"
+                fields = f"id,substr({label},1,240) label,cwd,updated_at,model_provider,rollout_path"
+            query = f"SELECT {fields} FROM threads WHERE archived=0 AND source IN ('vscode','cli','exec')"
             if "thread_source" in columns:
                 query += " AND coalesce(thread_source,'user')='user'"
             for column in ("agent_role", "attached_thread_parent_id"):
@@ -93,14 +98,30 @@ def read_index(thread=None):
             args = ()
             if isinstance(thread, list):
                 if not thread:
-                    return {}
+                    return []
                 query += " AND id IN (" + ",".join("?" for _ in thread) + ")"
                 args = tuple(thread)
             elif thread is not None:
                 query += " AND id=?"
                 args = (thread,)
-            rows = db.execute(query + " ORDER BY updated_at DESC,id", args).fetchall()
-        base = (home / "sessions").resolve()
+            return db.execute(query + " ORDER BY updated_at DESC,id", args).fetchall()
+    except (OSError, RuntimeError, sqlite3.Error):
+        raise ValueError("无法读取 Codex 本机会话索引。请检查版本或稍后重试。") from None
+
+
+def first_messages(threads):
+    """Opt-in local metadata for specific shared threads, never MCP session listings."""
+    if not threads:
+        return {}
+    rows = _index_rows(list(threads), first_messages=True)
+    return {row["id"]: row["first_message"] for row in rows if isinstance(row["first_message"], str)}
+
+
+def read_index(thread=None):
+    """Read the ordinary searchable index without fetching first messages."""
+    rows = _index_rows(thread)
+    try:
+        base = (local_home() / "sessions").resolve()
         return {item["thread"]: item for r in rows if (item := _entry(r, base))}
     except (OSError, RuntimeError, sqlite3.Error):
         raise ValueError("无法读取 Codex 本机会话索引。请检查版本或稍后重试。") from None

@@ -214,16 +214,18 @@ class ProfileTests(TestCase):
                 listing = await mcp.local_provider.get_tool("list_codex_profiles")
                 delegate = await mcp.local_provider.get_tool("delegate_to_codex")
                 self.assertEqual(set(delegate.parameters["properties"]),
-                                 {"goal","idempotency_key","profile_id","session_id","context","acknowledgement"})
+                                 {"goal","idempotency_key","profile_id","session_id","context","acknowledgement","codex_mode"})
                 self.assertEqual(set(delegate.parameters["required"]), {"goal","idempotency_key"})
                 with self.assertRaises(ToolError):
                     await listing.fn()
                 start = await mcp.local_provider.get_tool("start_conductor_request")
                 self.assertEqual(set(start.parameters["properties"]),
-                                 {"request_id", "context", "session_id", "acknowledgement"})
+                                 {"request_id", "context", "session_id", "acknowledgement", "codex_mode"})
                 self.assertEqual(start.parameters["required"], ["request_id"])
                 agents = await mcp.local_provider.get_tool("list_codex_sessions")
                 for tool in (delegate, start):
+                    self.assertIn("codex_mode=standard", tool.description)
+                    self.assertIn("orchestrated", str(tool.parameters["properties"]["codex_mode"]))
                     self.assertIn("Prefer answering", tool.description)
                     self.assertIn("explicit Codex requests", tool.description)
                     self.assertIn("opt-outs", tool.description)
@@ -239,7 +241,9 @@ class ProfileTests(TestCase):
                     self.assertEqual((await listing.fn())["profiles"],self.engine.shared_profiles())
                     with self.assertRaises(ToolError):
                         await delegate.fn("test","mcp-check-id","hidden")
-                    result = await delegate.fn("test", "mcp-check-id", "account", acknowledgement="交给 Codex 核对了。")
+                    result = await delegate.fn("test", "mcp-check-id", "account", codex_mode="standard",
+                                               acknowledgement="交给 Codex 核对了。")
+                    self.assertEqual(result["codex_mode"], "standard")
                     self.assertEqual(result["profile"]["id"], "account")
                     self.assertIn("交给 Codex 核对了。", [m["text"] for m in self.engine.message_page()["messages"]
                                                         if m["kind"] == "acknowledgement"])

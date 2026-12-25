@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 from queue import SimpleQueue
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -40,16 +41,36 @@ class Endpoint(BaseHTTPRequestHandler):
         resp = dict(id=f"resp_{n}", object="response", model=req["model"], created_at=1)
         try:
             event("response.created", response=dict(resp, status="in_progress", output=[]))
-            srv.ready.set()
-            srv.release.wait(12)
-            if srv.repo and not any(i.get("type") == "function_call_output" for i in req["input"]):
+            # Memory maintenance can hit this loopback server concurrently.
+            # Only the actual test turn may signal readiness for turn/steer.
+            if getattr(srv, "turn_marker", "") in str(req["input"]):
+                srv.ready.set()
+                srv.release.wait(12)
+            # A deliberately prompt-gated harmless command exercises the real CLI
+            # reviewer via the same local Responses provider as the task.
+            review = getattr(srv, "review", None)
+            schema = req.get("text", {}).get("format", {}).get("schema", {})
+            if review and n == 1:
+                item = dict(type="function_call", id="fc_policy", call_id="call_policy",
+                            arguments=json.dumps(dict(cmd="Write-Output 'LOCAL_APPROVAL_CHECK'")),
+                            name="exec_command")
+            elif review and "risk_level" in schema.get("properties", {}):
+                assessment = json.dumps(dict(risk_level="low", user_authorization="high",
+                                             outcome=review, rationale="Fixture decision."))
+                item = dict(type="message", id=f"review_{n}", role="assistant", content=[
+                    dict(type="output_text", text=assessment, annotations=[])])
+            elif srv.repo and not any(i.get("type") == "function_call_output" for i in req["input"]):
                 item = dict(type="function_call", id="fc_test", call_id="call_1",
                             arguments='{"path":"sample.md"}', name="mcp__repo__read_source")
                 if any(t.get("name") == "mcp__repo" for t in req.get("tools", [])):
                     item.update(namespace="mcp__repo", name="read_source")
             else:
                 result = "steered" if "STEER-ONLY" in str(req["input"]) else "original"
-                msg = json.dumps(dict(passed=True, result=result, review="Verified input", rework=[]))
+                msg = json.dumps(getattr(srv, "verdict", None) or dict(
+                    passed=True, outcome="completed", result=result, review="Verified input", rework=[]),
+                    ensure_ascii=False)
+                if getattr(srv, "plain_reply", None) is not None:
+                    msg = srv.plain_reply
                 item = dict(type="message", id=f"msg_{n}", role="assistant",
                             content=[dict(type="output_text", text=msg, annotations=[])])
             event("response.output_item.done", output_index=0, item=item)
@@ -67,6 +88,24 @@ class Control:
 
 
 class RuntimeTests(TestCase):
+    def test_rpc_long_stream_counts_only_individual_records(self):
+        import io
+        from types import SimpleNamespace
+        line = json.dumps(dict(method="item/agentMessage/delta", params={"delta": "x"*200000})).encode() + b"\n"
+        complete = b'{"method":"turn/completed","params":{}}\n'
+        for size, expected in ((len(line), dict), (len(line)-1, RuntimeError)):
+            proc = SimpleNamespace(stdin=io.BytesIO(), stdout=io.BytesIO(line*100 + complete))
+            rpc = runtime._Rpc(proc, size)
+            try:
+                item = rpc.inbox.get(timeout=6)
+                self.assertIsInstance(item, expected)
+                if expected is dict:
+                    self.assertEqual(item["method"], "turn/completed")
+            finally:
+                rpc.close()
+                rpc.reader.join(timeout=1)
+                rpc.writer.join(timeout=1)
+
     def test_confirmation_requires_exact_turn_id(self):
         for result in (None, {}, {"turnId": "another"}, {"turnId": "current"}):
             with self.subTest(result=result):
@@ -120,6 +159,26 @@ class RuntimeTests(TestCase):
                         dict(sandbox={"type": "dangerFullAccess"})):
             with self.subTest(changes=changes), self.assertRaises(RuntimeError):
                 runtime._check_thread(data | changes, params, thread)
+
+    def test_full_requires_effective_auto_review_before_prompt(self):
+        thread = "12345678-abcd-1234-abcd-123456789012"
+        params = dict(cwd=str(Path.cwd()), modelProvider="selected", sandbox="danger-full-access")
+        data = dict(thread={"id": thread}, approvalPolicy="on-request", approvalsReviewer="auto_review",
+                    modelProvider="selected", cwd=params["cwd"], sandbox={"type": "dangerFullAccess"})
+        self.assertEqual(runtime._check_thread(data, params, thread), thread)
+        for changes in (dict(approvalPolicy="never"), dict(approvalsReviewer="user"),
+                        dict(approvalsReviewer=None)):
+            with self.assertRaisesRegex(o.ExecutionError, "自动审核"):
+                runtime._check_thread(data | changes, params, thread)
+
+    def test_client_callbacks_cannot_grant_extra_access(self):
+        def response(method):
+            return runtime._client_response(dict(id=7, method=method, params={"command": "private"}))
+        for tool in ("commandExecution", "fileChange"):
+            self.assertEqual(response(f"item/{tool}/requestApproval"), dict(id=7, result={"decision": "decline"}))
+        self.assertEqual(response("item/permissions/requestApproval"),
+                         dict(id=7, result=dict(permissions={}, scope="turn")))
+        self.assertEqual(response("unknown")["error"]["code"], -32601)
 
     def test_no_replay_when_turn_start_is_unconfirmed(self):
         home = self.enterContext(tempfile.TemporaryDirectory())
@@ -177,7 +236,146 @@ class LoopbackTurns(TestCase):
                           workspace=str(self.work), session=self.session, profile=self.profile,
                           control=self.control, **kwargs)
 
+    def turn_requests(self):
+        marker = getattr(self.srv, "turn_marker", "")
+        return [r for r in self.srv.requests if marker in str(r[2]["input"])]
+
+    def check_plain(self):
+        req = self.turn_requests()[-1][2]
+        self.assertNotIn("schema", req.get("text", {}).get("format", {}))
+        self.assertFalse(any(t.get("name") in ("spawn_agent", "send_input", "wait_agent")
+                             for t in req.get("tools", [])))
+
+    def test_standard_and_orchestration_in_one_thread(self):
+        self.srv.plain_reply = "普通回复，无需 JSON"
+        self.srv.release.set()
+        self.assertEqual(self.invoke("read marker", permission="full", codex_mode="standard"), self.srv.plain_reply)
+        self.check_plain()
+        thread, = [text for tag, text in self.events if tag == "thread"]
+        self.session = replace(self.session, thread=thread)
+        self.srv.plain_reply = None
+        self.assertEqual(self.invoke("verify marker", permission="full"), "original")
+        self.assertEqual(self.srv.requests[-1][2]["text"]["format"]["schema"], o._VERDICT)
+        self.srv.plain_reply = "仍是同一会话"
+        self.assertEqual(self.invoke("read again", permission="full", codex_mode="standard"), self.srv.plain_reply)
+        self.check_plain()
+        self.assertEqual([text for tag, text in self.events if tag == "thread"], [thread]*3)
+        self.assertFalse(any("沿用普通" in text for _, text in self.events))
+
+    def test_desktop_direct_continues_real_cli_without_reporting_to_dot(self):
+        from contextlib import closing
+        from uuid import uuid4
+        from conductor.engine import Engine
+        from tests.test_online import Bridge
+        self.srv.release.set()
+        profile = replace(self.profile, exposed=True)
+        with closing(Engine(self.home / "chat.db", mode="live", workspace=str(self.work),
+                            bridge=Bridge(), delegation=True)) as engine:
+            engine.profiles.profiles[profile.id] = profile
+            engine.set_permission("full", previous="read", confirm=True)
+            initial = engine.delegate("CONTINUITY-FROM-DELEGATION", "seed-test", profile_id=profile.id)
+            with engine.changed:
+                self.assertTrue(engine.changed.wait_for(lambda: not engine.cancels, timeout=30))
+                self.assertTrue(engine.changed.wait_for(lambda: engine.db.execute(
+                    "SELECT 1 FROM pending WHERE kind='report'").fetchone(), timeout=4))
+                thread = engine._turn(initial["task_id"])["thread"]
+            self.assertTrue(thread)
+            for question, reply in (("FIRST-DIRECT-PROMPT", "直接回答一"), ("SECOND-DIRECT-PROMPT", "直接回答二")):
+                self.srv.plain_reply = reply
+                last = engine.state()["tasks"][0]
+                receipt = engine.direct_chat(dict(id=uuid4().hex, parent=last["id"], text=question,
+                    revision=engine.profiles.revision, permission=engine.permission, session_key=last["session_key"]))
+                with engine.changed:
+                    self.assertTrue(engine.changed.wait_for(lambda: not engine.cancels, timeout=30))
+                    self.assertEqual(engine._turn(receipt["id"])["thread"], thread)
+                result = engine.state()["tasks"][0]
+                self.assertEqual((result["result"], result["status"]), (reply, "done"))
+                self.check_plain()
+                history = str(self.srv.requests[-1][2]["input"])
+                for expected in ("CONTINUITY-FROM-DELEGATION", "FIRST-DIRECT-PROMPT", question, "请直接回复用户"):
+                    self.assertIn(expected, history)
+                self.assertEqual(len(engine.bridge.sent), 1)
+                self.assertNotIn(question, str(engine.state()["messages"]))
+                self.assertNotIn(question, str(engine.sessions()))
+
+    def test_standard_memory_and_live_steer(self):
+        self.profile = replace(self.profile, memory=True)
+        memory = self.home / "memories_v2"
+        memory.mkdir()
+        (memory / "memory_summary.md").write_text("FAKE-ORDINARY-MEMORY", encoding="utf8")
+        self.srv.turn_marker = "read marker"
+        self.srv.plain_reply = "direct response"
+        with ThreadPoolExecutor(1) as pool:
+            run = pool.submit(self.invoke, "read marker", permission="full", codex_mode="standard")
+            try:
+                self.assertTrue(self.srv.ready.wait(8) or run.result())
+                self.control.send("STANDARD-STEER")
+            finally:
+                self.srv.release.set()
+            self.assertEqual(run.result(timeout=12), "direct response")
+        self.check_plain()
+        req = self.turn_requests()[-1][2]
+        self.assertIn("STANDARD-STEER", str(req["input"]))
+        self.assertIn("FAKE-ORDINARY-MEMORY", str(req))
+        self.assertNotIn("你是这项委派的 Codex 主 Agent", str(req["input"]))
+        self.assertEqual(req["reasoning"]["effort"], "high")
+        self.assertEqual(req["model"], "lab/model-a")
+
+    @skipUnless(shutil.which("git"), "requires git for the isolated checkout")
+    @skipUnless(os.name == "nt", "PowerShell review fixture")
+    def test_auto_review_under_full_access_and_on_resume(self):
+        self.session.directory.mkdir()
+        rules = self.session.directory / "rules"
+        rules.mkdir()
+        (rules / "test.rules").write_text(
+            'prefix_rule(pattern=["Write-Output"], decision="prompt", justification="Fixture only")\n',
+            encoding="utf8")
+        self.srv.release.set()
+        self.srv.plain_reply = "done"
+        for decision in ("allow", "deny"):
+            with self.subTest(decision=decision):
+                self.srv.requests.clear()
+                self.events.clear()
+                self.srv.review = decision
+                self.assertEqual(self.invoke("local permission fixture", permission="full", codex_mode="standard"),
+                                 "done")
+                thread, = [t for stage, t in self.events if stage == "thread"]
+                if self.session.thread:
+                    self.assertEqual(thread, self.session.thread)
+                self.session = replace(self.session, thread=thread)
+                self.assertEqual(len(self.srv.requests), 3)
+                self.assertEqual({req["model"] for _, _, req in self.srv.requests}, {self.profile.model})
+                self.assertIn("risk_level", self.srv.requests[1][2]["text"]["format"]["schema"]["properties"])
+                self.assertIn("approval", [stage for stage, _ in self.events])
+                self.assertNotIn("LOCAL_APPROVAL_CHECK", str(self.events))
+                results = [msg["output"] for msg in self.srv.requests[-1][2]["input"]
+                           if msg.get("type") == "function_call_output"]
+                if decision == "allow":
+                    self.assertIn("LOCAL_APPROVAL_CHECK", results[-1])
+                    self.assertIn("自动审核已通过", str(self.events))
+                else:
+                    self.assertIn("Rejected", results[-1])
+                    self.assertIn("自动审核未通过", str(self.events))
+                    self.assertNotIn("已执行本地命令", str(self.events))
+
+    def test_exec_standard_resume(self):
+        # Avoid inheriting Git overrides from the host or another test checkout.
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+        subprocess.run(["git", "init", "-q"], cwd=self.work, check=True, env=env)
+        self.srv.plain_reply = "plain answer"
+        self.srv.release.set()
+        for _ in range(2):
+            value = o.run_goal("sample", lambda *event: self.events.append(event), self.cancel, mode="live",
+                               workspace=str(self.work), session=self.session, profile=self.profile,
+                               permission="full", codex_mode="standard")
+            self.assertEqual(value, self.srv.plain_reply)
+            self.check_plain()
+            threads = [text for tag, text in self.events if tag == "thread"]
+            self.session = replace(self.session, thread=threads[0])
+        self.assertEqual(threads, [threads[0]]*2)
+
     def test_steer_and_resume_same_thread(self):
+        self.srv.turn_marker = "INITIAL-GOAL"
         self.profile = replace(self.profile, memory=True)
         memory = self.home / "memories_v2"
         memory.mkdir()
@@ -201,23 +399,41 @@ class LoopbackTurns(TestCase):
         self.assertIsNone(self.control.send)
         with self.assertRaises(ValueError):
             send("stale")
-        self.assertEqual(len(self.srv.requests), 2)
+        self.assertEqual(len(self.turn_requests()), 2)
         thread, = [text for tag, text in self.events if tag == "thread"]
         self.session = replace(self.session, thread=thread)
         self.assertEqual(self.invoke("FOLLOWUP", permission="full"), "steered")
         self.assertEqual([text for tag, text in self.events if tag == "thread"], [thread, thread])
         self.assertFalse(any("沿用普通" in text for _, text in self.events))
-        self.assertEqual(len(self.srv.requests), 3)
-        for n, (path, auth, req) in enumerate(self.srv.requests):
+        self.assertEqual(len(self.turn_requests()), 3)
+        for path, auth, req in self.srv.requests:
             self.assertEqual((path, auth), ("/v1/responses", "Bearer fake-local-only"))
+            self.assertNotIn("wrong-key", str(req))
+        for n, (_, _, req) in enumerate(self.turn_requests()):
             self.assertEqual(req["model"], "lab/model-a")
             self.assertEqual(req["reasoning"]["effort"], "high")
             self.assertEqual(req["text"]["format"]["schema"], o._VERDICT)
             self.assertIn("INITIAL-GOAL", str(req["input"]))
             self.assertEqual("STEER-ONLY 补充" in str(req["input"]), n > 0)
             self.assertIn("LOCAL-FAKE-MEMORY", str(req))
-            self.assertNotIn("wrong-key", str(req))
             self.assertTrue(any("agent" in t.get("name", "") for t in req["tools"]))
+
+    def test_read_only_direct_can_answer_from_context_without_claiming_a_new_read(self):
+        self.srv.repo = True
+        self.srv.release.set()
+        (self.work / "sample.md").write_text("FAKE-CHAT-INPUT", encoding="utf8")
+        self.assertEqual(self.invoke("Read sample", repo_only=True), "original")
+        thread, = [text for tag, text in self.events if tag == "thread"]
+        self.session = replace(self.session, thread=thread)
+        self.srv.repo = False
+        self.srv.plain_reply = "contextual reply"
+        self.assertEqual(self.invoke("Explain the previous answer", repo_only=True,
+                                    codex_mode="standard", direct=True), "contextual reply")
+        self.check_plain()
+        req = self.srv.requests[-1][2]
+        self.assertIn("FAKE-CHAT-INPUT", str(req["input"]))
+        self.assertFalse(any(t.get("name") in ("exec_command", "shell", "shell_command")
+                             for t in req.get("tools", [])))
 
     def test_repo_read_is_enforced(self):
         self.srv.repo = True

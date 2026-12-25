@@ -161,25 +161,42 @@ class OnlineTests(TestCase):
         e.pause_delegation(False)
         self.assertFalse(e.delegate("read", "request-a")["duplicate"])
 
-    def test_limits(self):
+    def test_admission_queues_bursts_without_hourly_rejection(self):
         gate = threading.Event()
-        e = self.make(runner=lambda *a, **kw: gate.wait(4) and "ok")
+        calls = []
+        def run(goal, emit, cancel, **kw):
+            calls.append(goal)
+            gate.wait(10)
+            return "ok"
+
+        with mock.patch("conductor.engine.WORKERS", 4):
+            e = self.make(runner=run)
+        self.addCleanup(e.close)
         try:
-            for n in range(2):
-                e.delegate("test", f"request-{n}")
-            with self.assertRaisesRegex(ValueError, "两项"):
-                e.delegate("test", "request-3")
-            self.assertTrue(e.delegate("test", "request-0")["duplicate"])
+            keys = [e.delegate(str(i), f"request-{i}")["task_id"] for i in range(18)]
+            with e.changed:
+                self.assertTrue(e.changed.wait_for(lambda: len(e.executing) == 4, timeout=4))
+            tasks = e.state()["tasks"]
+            self.assertEqual(sum(t["status"] == "queued" for t in tasks), 14)
+            self.assertEqual(len(set(keys)), 18)
+            self.assertTrue(e.delegate("0", "request-0")["duplicate"])
+            e.cancel(keys[-1])
         finally:
             gate.set()
-            e.close()
-        with closing(sqlite3.connect(self.db)) as c, c:
-            c.executemany("INSERT INTO delegations VALUES(?,?,?)",
-                          [(f"n{i}", f"t{i}", time.time()) for i in range(10)])
-        e = self.make()
-        self.addCleanup(e.close)
-        with self.assertRaisesRegex(ValueError, "12"):
-            e.delegate("read", "request-new")
+        e.pool.shutdown(wait=True)
+        self.assertCountEqual(calls, map(str, range(17)))
+        self.assertEqual(e.state()["tasks"][0]["status"], "cancelled")
+
+    def test_long_goal_and_private_context_pass_through_once(self):
+        import json
+        goal, background = "题"*50000, "背景"*22000 + "END"
+        with closing(self.make()) as e:
+            e.delegate(goal, "long-goal", context=background)
+            e.pool.shutdown(wait=True)
+            self.assertEqual(json.loads(self.calls[0][0].split("\n", 1)[1]),
+                             {"user_goal": goal, "dot_context": background})
+            self.assertNotIn("背景", str(e.bridge.sent))
+            self.assertNotIn("背景", str(e.state()["messages"]))
 
     def test_only_pinned_grant_and_dedicated_scope(self):
         token = SimpleNamespace(subject="owner", client_id="id", token="test",
@@ -240,7 +257,10 @@ class OnlineTests(TestCase):
                 e.close()
         with closing(sqlite3.connect(self.db)) as c, c:
             self.assertEqual(c.execute("SELECT task FROM delivery_queue").fetchone()[0], key)
-            c.execute("UPDATE delivery_queue SET retry=0")
+            c.execute("UPDATE delivery_queue SET retry=0, created=created-10*86400")
+        with closing(self.make(owner_binding="unrelated")) as other:
+            other._deliver_next()
+            self.assertFalse(self.bridge.report.is_set())
         e = self.make()
         self.addCleanup(e.close)
         self.assertTrue(self.bridge.report.wait(4))

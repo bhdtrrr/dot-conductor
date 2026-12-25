@@ -6,7 +6,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-from conductor.bridge import BridgeError, DotBridge
+from conductor.bridge import BridgeCapacityError, BridgeError, DotBridge
 
 
 class MockBridge(BaseHTTPRequestHandler):
@@ -132,9 +132,10 @@ class DotBridgeTest(unittest.TestCase):
         for url in ["http://example.org", "https://token@localhost", "https://localhost/?key=x"]:
             with self.assertRaises(BridgeError):
                 DotBridge(url, "test-key")
-        for message in [" ", "x" * 16001]:
-            with self.assertRaises(BridgeError):
-                self.bridge.send(message)
+        with self.assertRaises(BridgeError):
+            self.bridge.send(" ")
+        with self.assertRaises(BridgeCapacityError):
+            self.bridge.send("x"*300000, idempotency_key="oversize")
         self.assertEqual(self.srv.posts, [])
 
     def test_no_redirects_or_secret_leaks(self):
