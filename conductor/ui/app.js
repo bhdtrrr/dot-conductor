@@ -11,16 +11,16 @@ const active = task => cancellable(task) || task.status === "reporting";
 const states = {waiting: "等待 Dot 启动", queued: "等待中", running: "进行中", reporting: "等待 Dot 汇报",
   undelivered: "未收到汇报", done: "已完成", failed: "未完成", cancelled: "已取消"};
 const stages = {plan: "接手", work: "执行", delegate: "分派", rework: "返工",
-  review: "验收", delivery: "交付", system: "状态"};
+  review: "验收", delivery: "交付", system: "状态", steer: "追加指令"};
 const bridges = {demo: "本地演示", codex: "本地 Codex", connected: "桥接在线", offline: "桥接离线", unconfigured: "未配置桥接"};
 const levels = {read: "只读", workspace: "仓库开发", full: "完全访问"};
-const kinds = {assignment: "委派", report: "最终汇报", progress: "进度", goal: "背景",
-  failure: "状态回复", push: "推送", chat: "回复"};
+const kinds = {acknowledgement: "已接单", report: "最终汇报", progress: "进度",
+  failure: "状态回复", push: "推送", chat: "回复", slack: "Slack"};
 let previousLevel, savingAccess = false, savingRemote = false;
 const narrow = matchMedia("(max-width: 760px)");
 const drafts = {chat: "", delegate: ""};
 let state = null, route = "chat", filter = "all", online = false, sending = false;
-let scrollNext = true, followingLatest = true, requestSerial = 0, pollTimer;
+let scrollNext = true, followingLatest = true, requestSerial = 0, pollTimer, stateRequest;
 
 function element(tag, cls, value) {
   const node = document.createElement(tag);
@@ -71,11 +71,14 @@ function timestamp(iso) {
   return node;
 }
 
-async function api(path, body) {
+async function api(path, body, waitRevision) {
   const options = {headers: {"X-Conductor": "1"}, cache: "no-store"};
   // The avatar stays in memory between polls, even on a long-running desktop.
   if (path === "state" && state?.appearance_revision) {
     options.headers["X-Appearance-Revision"] = state.appearance_revision;
+  }
+  if (path === "state" && waitRevision != null) {
+    options.headers["X-Wait-Revision"] = String(waitRevision);
   }
   if (body) {
     options.method = "POST";
@@ -83,7 +86,12 @@ async function api(path, body) {
     options.body = JSON.stringify(body);
   }
   const controller = new AbortController();
-  const timeout = body?.action === "test" ? (body.test_mode === "full" ? 135000 : 75000) : 8000;
+  if (path === "state") {
+    stateRequest?.abort();
+    stateRequest = controller;
+  }
+  const timeout = path === "steer" ? 15000 : path === "slack" ? 35000 :
+    body?.action === "test" ? (body.test_mode === "full" ? 135000 : 75000) : 8000;
   const timer = setTimeout(() => controller.abort(), timeout);
   try {
     const response = await fetch("/api/" + path, {...options, signal: controller.signal});
@@ -91,7 +99,12 @@ async function api(path, body) {
       const error = await response.json().catch(() => ({}));
       throw new Error(error.error || "请求失败（" + response.status + "）");
     }
-    return await response.json();
+    const data = await response.json();
+    // A newly opened panel can still be served by a worker finishing older tasks.
+    if (path === "state" || path === "messages") {
+      data.messages = data.messages.filter(m => !(m.role === "dot" && m.kind === "goal"));
+    }
+    return data;
   } finally {
     clearTimeout(timer);
   }
@@ -115,16 +128,27 @@ function describeProfile(p) {
     (p.memory ? " · 记忆读写" : "");
 }
 
+function composeFollowup(task) {
+  if (sending || !state.tasks.some(t => t.id === task.id && t.can_steer)) return;
+  resumeTask = {...task, direct: true};
+  showError("");
+  updateControls();
+  showTasks(false);
+}
+
 function updateControls() {
   const delegate = route === "delegate";
   const follow = resumeTask;
+  const direct = follow?.direct;
+  const unavailable = direct && !state.tasks.some(t => t.id === follow.id && t.can_steer);
   $("resume-bar").hidden = !follow;
   $("new-session").disabled = sending;
-  if (follow) $("resume-target").textContent = "继续 · " + shortSession(follow.session_id) + " · " + follow.title;
+  if (follow) $("resume-target").textContent = (direct ? "直达 Codex · 任务 " + follow.id.slice(0, 8) :
+    "继续 · " + shortSession(follow.session_id)) + " · " + follow.title;
   $("project").hidden = !state?.workspace;
   $("access-bar").hidden = !state?.workspace;
   $("history").hidden = !state?.remote;
-  $("history").disabled = !online || sending;
+  $("history").disabled = !online || sending || !!direct;
   $("permissions").disabled = !online;
   $("profiles").disabled = !online || !state?.profiles || !!follow;
   if (state?.profiles) {
@@ -146,15 +170,28 @@ function updateControls() {
   if (state?.remote) {
     const r = state.remote, stop = $("pause-remote");
     const active = r.expires * 1000 > Date.now();
+    const checking = r.https_failures === 1 ? "复查中" : r.https == null ? "检测中" : "";
+    const https = checking || (r.https ? "在线" : "离线");
     const issue = !online ? "服务断开" : state.bridge !== "connected" ? "桥接离线" :
-      !r.https ? "HTTPS 离线" : !r.bound ? "等待绑定" : !active ? "订阅失效" : "";
-    const label = issue || (r.paused ? "委派已暂停" : bridges.connected);
+      r.https === false ? "HTTPS 离线" : !r.bound ? "等待绑定" : !active ? "订阅失效" : "";
+    const slack = r.slack?.active;
+    const bridgeLabel = issue || (r.paused ? "委派已暂停" : checking ? "HTTPS " + checking : bridges.connected);
+    const label = slack ? (r.slack.problem ? "Slack 异常" : "Slack") + " · " + bridgeLabel : bridgeLabel;
+    renderTransport(r.slack);
     connection.disabled = false;
     connection.title = "查看连接状态，暂停或恢复委派";
     connection.setAttribute("aria-haspopup", "dialog");
-    connection.className = issue ? "offline" : r.paused ? "paused" : "connected";
+    connection.className = issue || (slack && r.slack.problem) ? "offline" : r.paused ? "paused" : checking ? "checking" : "connected";
     if (connection.textContent !== label) connection.textContent = label;
     $("remote-status").textContent = r.paused ? "已暂停" : issue || "已开启";
+    $("remote-https").textContent = online ? https : "未知";
+    $("remote-check").textContent = r.https_checked_at ?
+      new Date(r.https_checked_at * 1000).toLocaleString("zh-CN") : "等待首次检测";
+    const last = r.last_response;
+    const seconds = ms => (ms / 1000).toFixed(2) + " 秒";
+    $("remote-receipt").textContent = last ? seconds(last.receipt_ms) : "暂无记录";
+    $("remote-response").textContent = last ?
+      ({start: "启动委派 ", steer: "追加指令 "}[last.action] || "回复 ") + seconds(last.response_ms) : "暂无记录";
     $("remote-expiry").textContent = r.expires ? new Date(r.expires * 1000).toLocaleString("zh-CN") : "无有效订阅";
     stop.textContent = r.paused ? "恢复委派" : "暂停新委派";
     stop.disabled = !online || savingRemote;
@@ -163,13 +200,17 @@ function updateControls() {
   const sharing = state?.share_results ? "Dot 汇报 · 向 Dot 发送报告前 2000 字符" : "报告仅保存在本地";
   $("chat").setAttribute("aria-pressed", !delegate);
   $("delegate").setAttribute("aria-pressed", delegate);
-  input.placeholder = follow ? "告诉 Dot，这个会话接下来要做什么…" :
+  input.placeholder = direct ? "直接向正在执行的 Codex 补充要求…" :
+    follow ? "告诉 Dot，这个会话接下来要做什么…" :
     state?.remote ? "问 Dot，或让它帮你处理任务…" : delegate ? "描述目标、约束和验收标准…" : "给 Dot 发消息…";
-  $("send").disabled = disabled || sending || !input.value.trim();
-  $("send").setAttribute("aria-label", delegate ? "提交委派" : "发送消息");
+  $("send").disabled = disabled || sending || unavailable || !input.value.trim();
+  $("send").setAttribute("aria-label", direct ? "发送补充指令" : delegate ? "提交委派" : "发送消息");
   $("send").title = $("send").getAttribute("aria-label") + " (Enter)";
   let hint = "";
   if (!online) hint = state ? "本地服务已断开，正在重连…" : "正在连接本地服务…";
+  else if (direct) hint = sending ? "正在确认 Codex 是否收到指令…" : unavailable ?
+    "当前任务已结束或暂不可追加。草稿已保留，取消指定可返回对话。" :
+    "直接发给本轮 Codex，不经过 Dot，不新建任务";
   else if (state.bridge === "unconfigured") hint = "请先在本地服务配置 dots-bridge，再重启应用。";
   else if (state.mode === "demo") hint = "演示模式 · 所有回复和执行过程均为本地模拟";
   else if (state.mode === "codex") hint = "Enter 直接委派给 Codex · 消耗模型额度 · 报告仅保存在本机";
@@ -178,7 +219,7 @@ function updateControls() {
   if ($("hint").textContent !== hint) $("hint").textContent = hint;
   if (state?.mode === "codex") return;
   $("guide-mode").textContent = state?.mode === "live"
-    ? (state.remote ? "Dot 可以直接回复，也可以按当前权限自动启动 Codex，可能消耗模型额度。续聊沿用原模型。点右上角的连接状态可暂停委派。" :
+    ? (state.remote ? "Dot 优先用已有信息和自己的工具回答。需要本机执行、核实原会话或明确要求时，可按当前权限调用 Codex，可能消耗模型额度。续聊沿用原模型。点右上角的连接状态可暂停委派。" :
         "Dot 负责对话和补充背景。") + "Codex 主 Agent 自主决定分工、验收和返工。" +
       (state.share_results ? "验收后，目标和报告前 2000 字符会发送给 Dot，由它在对话中汇报。使用 --private-results 可关闭回传。" : "已关闭回传，报告仅保存在本地。")
     : "演示模式仅模拟对话和委派，数据保存在本地，不会调用真实模型。";
@@ -310,8 +351,12 @@ function renderWaiting() {
       row.append(badge);
     }
     const minutes = Math.floor((Date.now() / 1000 - sent) / 60);
+    const received = state.remote.accepted?.includes(id);
+    const sentBySlack = state.remote.slack?.sent.includes(id);
+    const label = sentBySlack ? (minutes > 0 ? "Slack 尚无回复，可取消等待后切回 MCP" : "Slack 已发送，等待 Dot 回复") :
+      received ? "平台已收件，等待 Dot 回复" : "等待 Dot 回复";
     waitingText(badge, !sent ? "正在发送给 Dot" :
-      minutes > 0 ? "等待 Dot 回复 · " + minutes + " 分钟" : "等待 Dot 回复");
+      minutes > 0 ? label + " · " + minutes + " 分钟" : label);
   }
   // Waiting for the final report is not cancellable. Keep this out of the
   // paginated log so it never replaces an actual message as the history cursor.
@@ -329,7 +374,75 @@ function renderWaiting() {
   }
 }
 
+// One short-lived card per active task, outside the paginated message log.
+const liveCards = new Map();
+function renderLiveProgress() {
+  const host = $("live-agents");
+  const live = state.tasks.filter(cancellable);
+  for (const [id, card] of liveCards) {
+    if (!live.some(t => t.id === id)) {
+      card.box.remove();
+      liveCards.delete(id);
+    }
+  }
+  for (const task of live) {
+    let card = liveCards.get(task.id);
+    if (!card) {
+      const box = element("article", "live-agent");
+      const meta = element("div", "live-meta");
+      const phase = element("b"), age = element("span", "live-age");
+      const title = element("strong", "live-title", task.title);
+      title.title = task.title;
+      const details = element("button", "", "详情");
+      details.type = "button";
+      details.onclick = () => focusTask(task.id);
+      const add = element("button", "live-add", "补充指令");
+      add.type = "button";
+      add.onclick = () => composeFollowup(card.task);
+      const summary = element("div", "live-note");
+      summary.setAttribute("role", "status");
+      meta.append(phase, age, add, details);
+      box.append(meta, title, summary);
+      host.append(box);
+      card = {box, phase, age, add, summary};
+      liveCards.set(task.id, card);
+    }
+    card.task = task;
+    const elapsed = Math.max(0, Math.floor((Date.now() - Date.parse(task.time)) / 1000)) || 0;
+    const since = elapsed >= 60 ? Math.floor(elapsed / 60) + " 分 " + elapsed % 60 + " 秒" : elapsed + " 秒";
+    taskText(card.age, task.id.slice(0, 8) + " · " + since);
+    const running = task.status === "running";
+    taskText(card.phase, (task.status === "waiting" ? "" : "Codex · ") +
+      (running && stages[task.stage] ? stages[task.stage] : states[task.status]));
+    card.add.hidden = !task.can_steer;
+    // Only user-facing runtime updates belong here. Never echo private Dot context.
+    const last = running && task.events.findLast(e => e.stage === task.stage);
+    const note = last?.text || task.stage_summary || "";
+    card.summary.hidden = !note;
+    taskText(card.summary, note);
+  }
+}
+
 function messageRow(message) {
+  if (message.kind === "local_report" && message.role === "system") {
+    const result = element("details", "message local-report");
+    result.dataset.id = message.id;
+    const head = element("summary");
+    const preview = element("span", "local-preview", message.text.replace(/\s+/g, " ").slice(0, 220));
+    head.append(element("b", "", "本地验收通过"), element("span", "", message.task_id?.slice(0, 8)),
+      timestamp(message.time), preview);
+    head.title = message.title || "查看本地报告";
+    result.append(head, reportBody(message.text));
+    return result;
+  }
+  if (message.role === "dot" && message.kind === "assignment") {
+    const task = element("details", "message system assignment");
+    task.dataset.id = message.id;
+    const summary = element("summary", "", "来自 Dot 的委派");
+    summary.append(timestamp(message.time));
+    task.append(summary, element("p", "", message.text));
+    return task;
+  }
   const row = element("article", "message " + message.role);
   row.dataset.id = message.id;
   if (message.role === "dot") {
@@ -341,8 +454,8 @@ function messageRow(message) {
     name.append(timestamp(message.time));
     row.append(name);
   }
-  row.append(message.role === "dot" && message.kind !== "assignment"
-    ? reportBody(message.text) : element("p", "", message.text));
+  if (message.kind === "steer") row.append(element("span", "kind", "补充给 Codex"));
+  row.append(message.role === "dot" ? reportBody(message.text) : element("p", "", message.text));
   if (message.role === "user") row.append(timestamp(message.time));
   return row;
 }
@@ -367,8 +480,10 @@ function renderMessages() {
     messages.append(...additions);
   }
   loadedMessages = true;
+  const oldHeight = timeline.scrollHeight;
   renderWaiting();
-  if (scrollNext || (appended && followingLatest)) showLatest();
+  renderLiveProgress();
+  if (scrollNext || (followingLatest && (appended || oldHeight !== timeline.scrollHeight))) showLatest();
   else if (appended) $("latest").hidden = false;
   scrollNext = false;
 }
@@ -406,21 +521,95 @@ async function cancelTask(id, button) {
   }
 }
 
-// Preserve each disclosure and the reader's scroll position across polls.
-const cards = new Map();
+// Keep each disclosure mounted across polls and filter changes.
+const cards = new Map(), taskGroups = new Map();
+const roundStages = {waiting: "待启动", queued: "排队中", running: "执行中", reporting: "待汇报"};
+
+function taskText(node, value) {
+  if (node.textContent !== String(value)) node.textContent = value;
+}
+
+function makeTaskGroup(session, open) {
+  const box = element("details", session ? "task-session" : "task-project");
+  const head = element("summary", "group-heading");
+  const name = element("span", "group-name"), count = element("span", "group-count");
+  head.append(name, count);
+  let preview;
+  if (session) {
+    preview = element("span", "group-preview");
+    head.append(preview);
+  } else {
+    head.prepend($("project").querySelector("svg").cloneNode(true));
+  }
+  box.open = open;
+  box.append(head);
+  return {box, head, name, count, preview};
+}
+
+// insertBefore on an already positioned node would disturb focus and scroll anchoring.
+function placeTask(group, box) {
+  const before = group.last ? group.last.nextSibling : group.box.firstChild;
+  if (box !== before) group.box.insertBefore(box, before);
+  group.last = box;
+}
+
 function renderTasks() {
   const current = state.tasks.filter(active).length;
-  $("count").textContent = state.tasks.length;
-  $("count").title = "最近 " + state.tasks.length + " 条委派，进行中 " + current + " 条。每轮续聊单独计数，最多显示 60 条。";
-  $("active-count").textContent = current || "";
-  let previous = null, visible = 0;
-  const seen = new Set();
-  for (const task of state.tasks) {
+  taskText($("count"), "进行中 " + current);
+  $("count").title = Object.entries(roundStages).map(([status, label]) =>
+    label + " " + state.tasks.filter(task => task.status === status).length).join(" · ");
+  taskText($("count-all"), state.tasks.length);
+  taskText($("count-active"), current);
+  taskText($("count-past"), state.tasks.length - current);
+  taskText($("active-count"), current || "");
+
+  // Order each group by its most recent matching round, with live work first.
+  const rows = state.tasks.map(task => ({
+    task, live: active(task), time: Date.parse(task.events.at(-1)?.time || task.time),
+    visible: filter === "all" || (filter === "active") === active(task)
+  })).sort((a, b) => b.visible - a.visible || b.live - a.live || b.time - a.time);
+  const root = {box: $("cards")}, groups = new Map(), seen = new Set();
+  function groupFor(parent, key, label, row) {
+    const session = parent !== root;
+    let group = groups.get(key);
+    if (!group) {
+      if (!taskGroups.has(key)) {
+        taskGroups.set(key, makeTaskGroup(session, !session || row.live || row === rows[0]));
+      }
+      group = taskGroups.get(key);
+      groups.set(key, group);
+      placeTask(parent, group.box);
+      group.last = group.head;
+      group.total = group.live = 0;
+      group.box.hidden = !row.visible;
+      taskText(group.name, label);
+      group.name.title = session ? row.task.session_id : label;
+      if (session) {
+        taskText(group.preview, row.task.title);
+        group.status = row.task.status;
+      }
+    }
+    if (row.visible) {
+      group.total++;
+      if (row.live) group.live++;
+    }
+    return group;
+  }
+  for (const row of rows) {
+    const {task} = row;
     seen.add(task.id);
+    const project = task.project_id || task.project || task.workspace || "";
+    const label = task.project || task.workspace?.split(/[\\/]/).filter(Boolean).pop() || "未标记项目";
+    let parent = groupFor(root, JSON.stringify([project]), label, row);
+    // Legacy rounds without an ID are independent tasks, never one shared session.
+    if (task.session_id) {
+      parent = groupFor(parent, JSON.stringify([project, task.session_id]), "会话 " + shortSession(task.session_id), row);
+    }
     let card = cards.get(task.id);
     if (!card) {
       const box = element("details");
-      box.open = active(task) && previous === null;
+      box.open = row.live && row === rows[0];
+      box.dataset.taskId = task.id;
       const head = element("summary");
       const meta = element("div", "meta");
       const badge = element("span", "state");
@@ -439,20 +628,29 @@ function renderTasks() {
       }
       const detail = element("div", "detail");
       box.append(head, detail);
-      $("cards").insertBefore(box, previous ? previous.nextSibling : $("cards").firstChild);
       card = {box, detail, badge, events: 0, status: null, result: null};
       cards.set(task.id, card);
     }
     const {box, badge, detail} = card;
-    previous = box;
-    box.hidden = filter !== "all" && (filter === "active") !== active(task);
-    if (!box.hidden) visible++;
+    placeTask(parent, box);
+    box.hidden = !row.visible;
+    card.task = task;
+    if (task.can_steer && !card.steer) {
+      card.steer = element("button", "resume steer", "补充指令");
+      card.steer.type = "button";
+      card.steer.onclick = () => composeFollowup(card.task);
+      detail.insertBefore(card.steer, card.cancel || null);
+    }
+    if (!task.can_steer && card.steer) {
+      card.steer.remove();
+      card.steer = null;
+    }
     if (task.resumable && !card.resume) {
       card.resume = element("button", "resume", "继续此会话");
       card.resume.type = "button";
       card.resume.onclick = () => {
         if (sending) return;
-        resumeTask = task;
+        resumeTask = card.task;
         selectRoute("delegate");
         showTasks(false);
       };
@@ -476,7 +674,7 @@ function renderTasks() {
       const title = element("h3", "", stages[item.stage] || item.stage);
       title.append(timestamp(item.time));
       step.append(title, element("p", "", item.text));
-      detail.insertBefore(step, card.cancel || card.result || null);
+      detail.insertBefore(step, card.steer || card.cancel || card.result || card.resume || null);
     }
     card.status = task.status;
     card.events = task.events.length;
@@ -505,10 +703,33 @@ function renderTasks() {
       cards.delete(id);
     }
   }
-  $("empty").hidden = visible > 0;
+  for (const [key, group] of taskGroups) {
+    if (!groups.has(key)) {
+      group.box.remove();
+      taskGroups.delete(key);
+      continue;
+    }
+    group.count.classList.toggle("live", group.live > 0);
+    const stage = group.preview ? roundStages[group.status] || states[group.status] :
+      group.live ? "进行中 " + group.live : "";
+    taskText(group.count, (stage ? stage + " · " : "") + group.total + " 轮");
+  }
+  $("empty").hidden = rows.some(row => row.visible);
   $("empty").querySelector("h3").textContent =
     {all:"暂无后台任务", active:"暂无进行中的任务", past:"暂无已结束的任务"}[filter];
   $("empty").querySelector("p").hidden = filter !== "all";
+}
+
+function focusTask(taskId) {
+  const card = cards.get(taskId);
+  if (!card) return false;
+  if (card.box.hidden) changeFilter("all");
+  if (narrow.matches) showTasks(true);
+  for (let node = card.box; node?.tagName === "DETAILS"; node = node.parentElement) node.open = true;
+  const head = card.box.querySelector("summary");
+  head.focus({preventScroll: true});
+  head.scrollIntoView({block: "center"});
+  return true;
 }
 
 function changeFilter(value) {
@@ -520,11 +741,11 @@ function changeFilter(value) {
   $("task-stream").scrollTop = 0;
 }
 
-async function refresh() {
+async function refresh(wait = false) {
   clearTimeout(pollTimer);
   const serial = ++requestSerial;
   try {
-    const next = await api("state");
+    const next = await api("state", null, wait ? state?.state_revision : undefined);
     if (serial !== requestSerial) return;
     online = true;
     if (!next.appearance && state) next.appearance = state.appearance;
@@ -554,10 +775,80 @@ async function refresh() {
   } finally {
     if (serial === requestSerial) {
       updateControls();
-      pollTimer = setTimeout(refresh, online ? 900 : 2200);
+      // The server wakes us immediately after a commit. Keep old workers compatible.
+      const watch = online && state?.state_revision != null;
+      pollTimer = setTimeout(() => refresh(watch), watch ? 35 : online ? 900 : 2200);
     }
   }
 }
+
+let changingTransport = false;
+function renderTransport(s) {
+  $("slack-settings").hidden = !s;
+  if (!s) return;
+  $("slack-route").textContent = s.active ? "Slack 私信 · 实验性" : "MCP 事件";
+  $("slack-summary").textContent = s.active ?
+    (s.threaded ? "继续当前消息列" : "下条消息将开启新消息列") + " · 委派与验收汇报仍走 MCP" :
+    "当前消息通过 MCP 事件发给 Dot。Slack 私信为实验功能，Dot 可能不响应应用发出的消息。";
+  $("slack-summary").title = s.link;
+  const warning = s.problem || (s.active && !s.timing ?
+    "已验证私信权限，本次连接尚未收到 Dot 回复。发送成功只表示 Slack 已接收。" : "");
+  $("slack-warning").hidden = !warning;
+  $("slack-warning").textContent = warning;
+  $("slack-latency").hidden = !s.active || !s.timing;
+  if (s.timing) $("slack-latency").textContent = "最近回复 · Slack " +
+    (s.timing.slack_ms / 1000).toFixed(2) + " 秒 · 本机往返约 " + (s.timing.total_ms / 1000).toFixed(2) + " 秒";
+  $("slack-toggle").hidden = !s.active && !s.configured;
+  $("slack-toggle").textContent = s.active ? "切回 MCP" : "启用 Slack";
+  $("slack-new").hidden = !s.active || !s.threaded;
+  $("slack-edit").textContent = !$("slack-fields").hidden ? "收起" : s.configured ? "配置" : "连接 Slack";
+  $("slack-forget").hidden = !s.configured && !s.active;
+  $("slack-connect").textContent = changingTransport ? "请稍候…" : "验证并启用";
+  for (const node of $("slack-settings").querySelectorAll("button,input")) {
+    node.disabled = !online || changingTransport;
+  }
+}
+function closeTransport() {
+  $("slack-fields").hidden = true;
+  $("slack-token").value = "";
+  $("slack-link").value = "";
+}
+$("remote").addEventListener("close", closeTransport);
+$("slack-edit").onclick = () => {
+  if ($("slack-fields").hidden) {
+    $("slack-fields").hidden = false;
+    $("slack-link").value = state.remote.slack.link;
+    $("slack-link").focus();
+  } else closeTransport();
+  renderTransport(state.remote.slack);
+};
+async function changeTransport(action) {
+  if (changingTransport) return;
+  const data = {action, revision: state.remote.slack.revision};
+  if (action === "connect") {
+    data.link = $("slack-link").value.trim();
+    data.token = $("slack-token").value.trim();
+    $("slack-token").value = "";
+  }
+  changingTransport = true;
+  $("remote-error").hidden = true;
+  renderTransport(state.remote.slack);
+  try {
+    await api("slack", data);
+    closeTransport();
+    await refresh();
+  } catch (error) {
+    $("remote-error").hidden = false;
+    $("remote-error").textContent = error.message;
+  } finally {
+    changingTransport = false;
+    renderTransport(state.remote.slack);
+  }
+}
+$("slack-connect").onclick = () => changeTransport("connect");
+$("slack-toggle").onclick = () => changeTransport(state.remote.slack.active ? "bridge" : "slack");
+$("slack-new").onclick = () => changeTransport("reset");
+$("slack-forget").onclick = () => changeTransport("forget");
 
 connection.onclick = () => {
   if (!state?.remote) return;
@@ -585,13 +876,27 @@ $("composer").onsubmit = async event => {
   event.preventDefault();
   if ($("send").disabled) return;
   const destination = route, text = input.value;
+  const target = resumeTask;
   sending = true;
   updateControls();
   showError("");
   try {
-    await api(destination === "delegate" ? "goals" : destination,
-      {text, permission: state.permission, revision: state.profiles?.revision || "initial",
-       session_id: resumeTask?.session_id || ""});
+    const body = {text, permission: state.permission, revision: state.profiles?.revision || "initial"};
+    if (target?.direct) {
+      // Keep the same receipt after a connection error, until the draft changes.
+      if (target.draft !== text) {
+        target.receipt = crypto.randomUUID();
+        target.draft = text;
+      }
+      const result = await api("steer", {...body, id: target.receipt, task_id: target.id});
+      if (result.status !== "accepted") {
+        showError("尚未确认 Codex 收到这条指令，请先核对任务进度。");
+        return;
+      }
+    } else {
+      await api(destination === "delegate" ? "goals" : destination,
+        {...body, channel_revision: state.remote?.slack?.revision || "bridge", session_id: target?.session_id || ""});
+    }
     resumeTask = null;
     if (route === destination && input.value === text) {
       input.value = "";
@@ -609,7 +914,15 @@ $("composer").onsubmit = async event => {
   }
 };
 
-input.oninput = updateControls;
+let nextPrepare = 0;
+input.oninput = () => {
+  updateControls();
+  if (online && state?.remote && !resumeTask?.direct && !state.remote.slack?.active && input.value && performance.now() >= nextPrepare) {
+    nextPrepare = performance.now() + 15000;
+    // The empty hint only warms DNS. Never send a draft or wait for it on submit.
+    api("prepare", {}).catch(() => {});
+  }
+};
 input.onkeydown = event => {
   if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229 && !event.shiftKey) {
     event.preventDefault();

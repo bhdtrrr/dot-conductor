@@ -53,6 +53,11 @@ class Sessions(TestCase):
             self.assertFalse(e.state()["tasks"])
             self.assertEqual(e.state()["messages"][-1]["id"], key)
             self.assertTrue(e.bridge.sent[0][1].startswith("[Conductor 消息]\n"))
+            envelope = json.loads(e.bridge.sent[0][1].split("\n", 1)[1])
+            self.assertEqual(envelope["message"], "How is the project?")
+            self.assertIn("优先", envelope["routing"])
+            self.assertIn("reply_to_app", envelope["routing"])
+            self.assertIn("acknowledgement", envelope["routing"])
             with self.assertRaises(ValueError):
                 e.start_request(req, reply_open=False)
             e._receive(dict(id="progress", request_id=req, kind="progress", text="checking"))
@@ -64,6 +69,107 @@ class Sessions(TestCase):
                 e.start_request(req)
             self.assertFalse(self.calls)
             self.assertFalse(e.state()["tasks"])
+
+    def test_receipt_and_response_timings_stay_with_their_request(self):
+        with closing(self.open()) as e:
+            first, a = self.ask(e)
+            second, b = self.ask(e)
+            sent = e.state()["remote"]["waiting"][second]
+            e.note_receipt(b, sent + .4)
+            e.note_receipt(b, sent + .9)
+            state = e.state()["remote"]
+            self.assertEqual(state["accepted"], [second])
+            self.assertEqual(set(state["waiting"]), {first, second})
+            self.assertNotIn("last_response", state)
+            e._receive(dict(id="progress", request_id=b, kind="progress", text="checking"))
+            self.assertNotIn("last_response", e.state()["remote"])
+            with mock.patch("conductor.engine.time.time", return_value=sent + 1.6):
+                e._receive(dict(id="end", request_id=b, kind="reply", text="ok"))
+            state = e.state()["remote"]
+            self.assertEqual(state["last_response"], dict(action="reply", receipt_ms=400, response_ms=1200))
+            self.assertFalse(state["accepted"])
+            self.assertEqual(list(state["waiting"]), [first])
+            e.note_receipt(a, time.time())
+            e.start_request(a)
+            self.assertEqual(e.state()["remote"]["last_response"]["action"], "start")
+            self.assertFalse(e.state()["remote"]["waiting"])
+
+    def test_acceptance_precedes_execution_and_delivery_and_is_not_a_prompt(self):
+        with closing(self.open()) as e:
+            key, req = self.ask(e, "compare")
+            started, release = threading.Event(), threading.Event()
+            runner = e.runner
+            def blocked(*args, **kwargs):
+                started.set()
+                if not release.wait(5):
+                    raise RuntimeError("timeout")
+                return runner(*args, **kwargs)
+            e.runner = blocked
+            ack = "已交给 Codex 对比，我会核对差异。"
+            try:
+                with ThreadPoolExecutor(4) as pool:
+                    results = list(pool.map(lambda _: e.start_request(
+                        req, "private instructions", acknowledgement=ack), range(5)))
+                self.assertEqual(sum(not r["duplicate"] for r in results), 1)
+                self.assertTrue(started.wait(3))
+                e._receive(dict(id="stale", request_id=req, kind="reply", text="duplicate"))
+                state = e.state()
+                self.assertEqual(state["tasks"][0]["status"], "running")
+                self.assertFalse(state["remote"]["waiting"])
+                self.assertEqual([(m["role"], m["kind"], m["text"]) for m in state["messages"]],
+                                 [("user", "chat", "compare"), ("dot", "acknowledgement", ack)])
+                self.assertEqual(len(e.bridge.sent), 1)
+            finally:
+                release.set()
+            e.pool.shutdown(wait=True)
+            self.assertIn("private instructions", self.calls[0][0])
+            self.assertNotIn(ack, self.calls[0][0])
+            with e.changed:
+                self.assertTrue(e.changed.wait_for(lambda: e.db.execute(
+                    "SELECT 1 FROM pending WHERE task=? AND kind='report'", (key,)).fetchone(), 5))
+            e._receive(dict(id="final", request_id="request-report-"+key, kind="reply", text="checked"))
+            self.assertEqual(e.state()["tasks"][0]["status"], "done")
+            self.assertEqual(len(e.bridge.sent), 2)
+        with closing(self.open()) as e:
+            self.assertTrue(e.start_request(req, acknowledgement="second")["duplicate"])
+            self.assertEqual([(m["kind"],m["text"]) for m in e.message_page()["messages"] if m["role"]=="dot"],
+                             [("acknowledgement", ack), ("report", "checked")])
+
+    def test_rejected_launch_does_not_confirm_or_consume_request(self):
+        with closing(self.open()) as e:
+            key, req = self.ask(e)
+            for bad in [None, "a" * 241, "bad\x00", "\ud800"]:
+                with self.assertRaises(ValueError):
+                    e.start_request(req, acknowledgement=bad)
+            with self.assertRaises(ValueError):
+                e.start_request(req, session_id="missing", acknowledgement="invalid session")
+            with mock.patch.object(e.pool, "submit", side_effect=RuntimeError("offline")):
+                with self.assertRaisesRegex(ValueError, "无法接单"):
+                    e.start_request(req, acknowledgement="false success")
+                with self.assertRaisesRegex(ValueError, "无法接单"):
+                    e.delegate("direct", "test-rejection", acknowledgement="false success")
+            self.assertTrue(e.awaiting_decision(req))
+            self.assertEqual([m["id"] for m in e.state()["messages"]], [key])
+            self.assertFalse(e.state()["tasks"])
+            self.assertFalse(e.cancels)
+            self.assertFalse(e.assigned)
+            e._receive(dict(id="rejection", request_id=req, kind="reply", text="未启动"))
+            self.assertEqual(e.state()["messages"][-1]["text"], "未启动")
+            self.assertFalse(self.calls)
+
+    def test_private_dm_confirmation_and_old_tool_fallback(self):
+        with closing(self.open()) as e:
+            first = e.delegate("inspect", "dm-acknowledge", context="internal", acknowledgement="我会核对配置。")
+            self.assertTrue(e.delegate("inspect", "dm-acknowledge", acknowledgement="other")["duplicate"])
+            with e.changed:
+                self.assertTrue(e.changed.wait_for(lambda: bool(self.calls) and
+                    e.state()["tasks"][0]["status"] == "reporting", 5))
+            _, req = self.ask(e, "again", session_id=first["session_id"])
+            e.start_request(req, acknowledgement="  ")
+            messages = e.message_page()["messages"]
+            self.assertEqual([m["text"] for m in messages if m["kind"]=="acknowledgement"], ["我会核对配置。"])
+            self.assertTrue(any(m["role"]=="system" and "继续原会话" in m["text"] for m in messages))
+            self.assertNotIn("internal", json.dumps(messages))
 
     def test_automatic_new_work_and_dot_selected_session(self):
         with closing(self.open()) as e:
@@ -88,6 +194,10 @@ class Sessions(TestCase):
             self.assertEqual(len(self.calls), 2)
             self.assertEqual(self.calls[1][1], self.thread)
             self.assertIn('"user_goal": "check that marker"', self.calls[1][0])
+            self.assertNotIn("reply_to_app", self.calls[1][0])
+            self.assertIn('"dot_context": "background"', self.calls[1][0])
+            self.assertNotIn("background", json.dumps(e.state()["messages"]))
+            self.assertEqual(e.db.execute("SELECT count(*) FROM messages WHERE kind='goal'").fetchone()[0], 0)
             with self.assertRaises(ValueError):
                 e.start_request(follow, session_id="changed")
             with self.assertRaises(ValueError):
@@ -112,6 +222,9 @@ class Sessions(TestCase):
             _, paused = self.ask(e)
             e.pause_delegation(True)
             _, during_pause = self.ask(e)
+            envelope = json.loads(e.bridge.sent[-1][1].split("\n", 1)[1])
+            self.assertIs(envelope["codex_enabled"], False)
+            self.assertIn("已暂停", envelope["routing"])
             e.pause_delegation(False)
             _, expired = self.ask(e)
             with e.tx():
@@ -131,6 +244,15 @@ class Sessions(TestCase):
             self.assertFalse(self.calls)
             self.assertFalse(e.state()["tasks"])
 
+    def test_routing_hint_preserves_large_escaped_messages(self):
+        with closing(self.open()) as e:
+            text = '"' * 7900
+            self.ask(e, text)
+            payload = e.bridge.sent[0][1]
+            self.assertLessEqual(len(payload), 16000)
+            self.assertEqual(json.loads(payload.split("\n", 1)[1])["message"], text)
+            self.assertFalse(e.state()["tasks"])
+
     def test_explicit_launch_and_followup_across_restart(self):
         with closing(self.open()) as e:
             key, req = self.request(e)
@@ -144,6 +266,7 @@ class Sessions(TestCase):
             e.pool.shutdown(wait=True)
             self.assertEqual(len(self.calls),1)
             self.assertIn("background", self.calls[0][0])
+            self.assertNotIn("background", json.dumps(e.state()["messages"]))
             self.assertIn('"user_goal": "goal"', self.calls[0][0])
             self.assertEqual(self.calls[0][1], "")
             self.assertTrue(e.sessions()["sessions"][0]["resumable"])

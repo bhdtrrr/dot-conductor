@@ -258,3 +258,25 @@ class OnlineTests(TestCase):
             c.execute("UPDATE oauth_grants SET refresh_expires_at=0")
             c.commit()
             self.assertFalse(online.owner_active(self.db))
+
+    def test_store_update_finds_desktop_codex_when_versioned_path_disappears(self):
+        current = self.root / "new" / "app" / "resources" / "codex.exe"
+        current.parent.mkdir(parents=True)
+        current.touch()
+        old = self.root / "previous" / "app" / "resources" / "codex.exe"
+
+        def lookup(command, **kwargs):
+            self.assertIn("Get-AppxPackage -Name OpenAI.Codex ", command[-1])
+            self.assertIn("PublisherId -eq '2p2nqsd0c76g0'", command[-1])
+            return str(self.root / "new") + "\n"
+
+        with mock.patch.dict(os.environ, {"SystemRoot": str(self.root)}), \
+                mock.patch.object(online.subprocess, "CREATE_NO_WINDOW", 0, create=True), \
+                mock.patch.object(online.subprocess, "check_output", side_effect=lookup) as query:
+            self.assertEqual(online.codex_path(current), current)
+            query.assert_not_called()
+            self.assertEqual(online.codex_path(old), current)
+            query.return_value = ""
+            query.side_effect = None
+            with self.assertRaisesRegex(RuntimeError, "Codex CLI unavailable"):
+                online.codex_path(old)

@@ -56,6 +56,57 @@ class LocalHistory(TestCase):
         with closing(sqlite3.connect(self.home / "state_5.sqlite")) as db, db:
             db.execute("UPDATE threads SET " + ",".join(k+"=?" for k in changes), tuple(changes.values()))
 
+    def batch(self, e):
+        rows = e.history({"action":"list"})["items"]
+        items = [dict(thread=r["thread"], updated=r["updated"], workspace=r["workspace"],
+                      provider=r["provider"], alias=f"公开名称 {i}", profile_id="account")
+                 for i, r in enumerate(rows)]
+        return dict(action="share_many", confirm="share_many", items=items,
+                    permission=e.permission, revision=e.profiles.revision)
+
+    def test_batch_grants_only_explicit_selection_and_can_revoke_one(self):
+        for _ in range(2):
+            fixture(self.home, self.root)
+        with closing(self.open()) as e:
+            batch = self.batch(e)
+            other = batch["items"].pop()
+            with mock.patch("conductor.engine.read_index", wraps=read_index) as index:
+                self.assertEqual(e.history(batch), {"count": 2})
+                index.assert_called_once_with([i["thread"] for i in batch["items"]])
+            shared = e.sessions()["sessions"]
+            self.assertEqual({r["title"] for r in shared}, {"公开名称 0", "公开名称 1"})
+            self.assertEqual(len({r["session_id"] for r in shared}), 2)
+            for value in ("private", str(self.root), *(i["thread"] for i in batch["items"])):
+                self.assertNotIn(value, str(shared))
+            self.assertFalse(self.runs)
+            self.assertFalse(e.bridge.sent)
+            with self.assertRaises(ValueError):
+                e.history(batch | {"items": [other, batch["items"][0]]})
+            self.assertEqual(len(e.sessions()["sessions"]), 2)
+            e.history(dict(action="revoke", session_id=shared[0]["session_id"]))
+            self.assertEqual(e.sessions()["sessions"], shared[1:])
+
+    def test_batch_rejection_rolls_back_first_grant(self):
+        fixture(self.home, self.root)
+        with closing(self.open()) as e:
+            batch = self.batch(e)
+            first, second = batch["items"]
+            for change in (dict(confirm="share"), dict(revision="old"), dict(permission="full"),
+                           dict(items=[]), dict(items=[first, first]), dict(items=[first, "all"])):
+                with self.assertRaises(ValueError):
+                    e.history(batch | change)
+            for invalid in (dict(alias=" "), dict(alias="a"*81), dict(updated="stale"),
+                            dict(provider="other"), dict(workspace="changed"), dict(profile_id="hidden")):
+                with self.assertRaisesRegex(ValueError, "第 2 项"):
+                    e.history(batch | dict(items=[first, second | invalid]))
+                self.assertFalse(e.sessions()["sessions"])
+            with closing(sqlite3.connect(self.home / "state_5.sqlite")) as db, db:
+                db.execute("UPDATE threads SET archived=1 WHERE id=?", (second["thread"],))
+            with self.assertRaisesRegex(ValueError, "归档"):
+                e.history(batch)
+            self.assertFalse(e.sessions()["sessions"])
+            self.assertFalse(e.db.execute("SELECT 1 FROM shared_history").fetchone())
+
     def test_opt_in_and_revoke_on_same_native_thread(self):
         with closing(self.open()) as e:
             self.assertEqual(e.sessions()["sessions"], [])

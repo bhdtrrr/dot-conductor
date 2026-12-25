@@ -87,8 +87,14 @@ class Handler(BaseHTTPRequestHandler):
             filename, mime = _ASSETS[self.path]
             return self._reply(200, (_UI / filename).read_bytes(), mime)
         if self.path == "/api/state" and self.headers.get("X-Conductor") == "1":
-            return self._reply(200, self.server.engine.state(
-                appearance_revision=self.headers.get("X-Appearance-Revision")))
+            state = self.server.engine.state(
+                wait_revision=self.headers.get("X-Wait-Revision"),
+                appearance_revision=self.headers.get("X-Appearance-Revision"))
+            try:
+                return self._reply(200, state)
+            except ConnectionError:
+                # A foreground refresh supersedes an older, outstanding watch.
+                return
         self._reply(404, {"error": "未知请求"})
 
     def do_POST(self):
@@ -98,19 +104,35 @@ class Handler(BaseHTTPRequestHandler):
             return self._reply(415, {"error": "仅支持 JSON"})
         try:
             n = int(self.headers.get("Content-Length", "0"))
-            max_size = 160_000 if self.path == "/api/appearance" else 100_000
+            max_size = {"/api/appearance": 160_000, "/api/history": 2_000_000}.get(self.path, 100_000)
             if not 0 < n <= max_size or self.headers.get("Transfer-Encoding"):
                 raise ValueError
             payload = json.loads(self.rfile.read(n).decode("utf-8"))
             if not isinstance(payload, dict):
                 raise ValueError
-            for value in payload.values():
+            for key, value in payload.items():
+                if self.path == "/api/history" and payload.get("action") == "share_many" and key == "items":
+                    if not isinstance(value, list):
+                        raise ValueError
+                    for item in value:
+                        if not isinstance(item, dict):
+                            raise ValueError
+                        for field in item.values():
+                            if not isinstance(field, str):
+                                raise ValueError
+                            field.encode("utf-8")
+                    continue
                 if not isinstance(value, str):
                     raise ValueError
                 value.encode("utf-8")
         except (ValueError, RecursionError):
             return self._reply(400, {"error": "消息格式或长度不正确。"})
         try:
+            if self.path == "/api/prepare" and not payload:
+                prepare = self.server.engine.prepare_link
+                if prepare:
+                    prepare()
+                return self._reply(200, {"ok": True})
             if self.path == "/api/cancel":
                 self.server.engine.cancel(payload.get("id"))
                 return self._reply(200, {"ok": True})
@@ -134,8 +156,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self._reply(200, self.server.engine.history(payload))
             if self.path == "/api/messages":
                 return self._reply(200, self.server.engine.message_page(payload.get("before", "")))
+            if self.path == "/api/slack":
+                self.server.engine.configure_slack(payload)
+                return self._reply(200, {"ok": True})
+            if self.path == "/api/steer":
+                from .steering import from_desktop
+                return self._reply(200, from_desktop(self.server.engine, payload))
             if self.path == "/api/ask":
                 key = self.server.engine.ask(payload.get("text"), session_id=payload.get("session_id", ""),
+                                             channel_revision=payload.get("channel_revision"),
                                              expected_permission=payload.get("permission"),
                                              expected_revision=payload.get("revision"))
                 return self._reply(202, {"id": key})

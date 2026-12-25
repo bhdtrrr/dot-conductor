@@ -146,6 +146,7 @@
           </div>
         </div>
         <div id="messages" role="log" aria-label="对话记录"></div>
+        <div id="live-agents" aria-label="Codex 实时进度"></div>
       </div>
       <div class="dock">
         <button id="latest" hidden>查看新消息 ↓</button>
@@ -195,15 +196,15 @@
       <div class="aside-title">
         <svg class="icon" aria-hidden="true"><use href="#i-layers"/></svg>
         <h2 id="tasks-title">后台任务</h2>
-        <span id="count">0</span>
+        <span id="count" role="status">进行中 0</span>
         <button class="quiet" id="close-tasks" aria-label="返回对话">
           <svg class="icon" aria-hidden="true"><use href="#i-close"/></svg>
         </button>
       </div>
       <nav aria-label="筛选任务">
-        <button aria-pressed="true" data-filter="all">全部</button>
-        <button aria-pressed="false" data-filter="active">进行中</button>
-        <button aria-pressed="false" data-filter="past">已结束</button>
+        <button aria-pressed="true" data-filter="all" title="最近 60 轮及所有进行中的任务，每次续聊单独计数">全部 <span id="count-all">0</span></button>
+        <button aria-pressed="false" data-filter="active">进行中 <span id="count-active">0</span></button>
+        <button aria-pressed="false" data-filter="past">已结束 <span id="count-past">0</span></button>
       </nav>
       <div id="task-stream">
         <div class="empty" id="empty">
@@ -285,8 +286,35 @@
       <h2 id="remote-title">连接与委派</h2>
       <button class="quiet" aria-label="关闭" autofocus><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
     </form>
+    <section id="slack-settings" hidden aria-label="对话通道">
+      <div class="transport-title"><h3>对话通道</h3><strong id="slack-route"></strong></div>
+      <p id="slack-summary"></p>
+      <p id="slack-latency" hidden></p>
+      <p id="slack-warning" role="status" hidden></p>
+      <div class="transport-actions">
+        <button id="slack-toggle" type="button" hidden></button>
+        <button id="slack-new" type="button" hidden>新建消息列</button>
+        <button id="slack-edit" type="button">连接 Slack</button>
+      </div>
+      <div id="slack-fields" hidden>
+        <label for="slack-link">个人 Dot 私信地址</label>
+        <input id="slack-link" type="url" autocomplete="off" spellcheck="false" maxlength="300"
+               placeholder="https://app.slack.com/client/T…/D…">
+        <label for="slack-token">Slack 用户令牌</label>
+        <input id="slack-token" type="password" autocomplete="off" maxlength="1050" placeholder="xoxp-…">
+        <p>请核对私信对象是你的 Dot。验证时只访问此私信，不发消息。令牌由 Windows 加密保存。启用后，你发出的消息和委派请求编号会发往 Slack。</p>
+        <div class="transport-actions">
+          <button id="slack-connect" type="button">验证并启用</button>
+          <button id="slack-forget" type="button" hidden>移除本机配置</button>
+        </div>
+      </div>
+    </section>
     <dl>
       <dt>远程委派</dt><dd id="remote-status"></dd>
+      <dt>公网 HTTPS</dt><dd id="remote-https"></dd>
+      <dt>上次检测</dt><dd id="remote-check"></dd>
+      <dt>最近消息 · 桥接到平台</dt><dd id="remote-receipt"></dd>
+      <dt>平台收件到 Dot 响应</dt><dd id="remote-response"></dd>
       <dt>本机接单上限</dt><dd>每小时 12 项</dd>
       <dt>订阅到期时间</dt><dd id="remote-expiry"></dd>
     </dl>
@@ -323,10 +351,15 @@
       <button class="quiet" aria-label="关闭本机会话"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
     </form>
     <section id="history-browse">
-      <p>仅在本机检索。逐条开放后，Dot 才能列出并继续这些会话。</p>
+      <p>只在本机搜索。确认开放后，Dot 才能查看和继续所选会话。</p>
       <div class="history-filters">
         <input type="search" id="history-search" aria-label="搜索会话" placeholder="标题、项目或日期（年-月-日）" maxlength="180">
         <label><input type="checkbox" id="shared-only"> 仅看已开放</label>
+      </div>
+      <div class="history-selection" id="history-selection">
+        <label><input type="checkbox" id="history-all" aria-controls="history-list"><span id="history-all-label">全选</span></label>
+        <span id="history-picked" role="status"></span>
+        <button class="primary" id="history-batch" type="button" disabled>批量开放</button>
       </div>
       <div id="history-list" role="list" aria-label="会话列表"></div>
       <div class="list-actions">
@@ -335,13 +368,11 @@
       </div>
     </section>
     <section id="history-edit" hidden>
-      <h3 id="history-original"></h3>
-      <small id="history-cwd"></small>
-      <label>给 Dot 显示的名称<input id="history-alias" maxlength="80" autocomplete="off"></label>
-      <label>续聊使用的模型<select id="history-model"></select></label>
-      <p id="history-model-info"></p>
+      <div id="history-models"></div>
+      <h3>给 Dot 显示的名称</h3>
+      <div id="history-names"></div>
       <p id="history-disclosure"></p>
-      <p>请先停止在其他窗口操作该会话。续聊会写入原会话，所选模型服务会收到相关历史，交付内容将回传给 Dot。</p>
+      <p>请先停止在其他窗口操作这些会话。续聊会写入原会话，所选模型服务会收到相关历史，交付内容将回传给 Dot。</p>
       <div class="row-actions">
         <button type="button" id="history-back">返回列表</button>
         <button type="button" class="primary" id="history-share">确认向 Dot 开放</button>

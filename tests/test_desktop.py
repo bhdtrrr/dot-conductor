@@ -55,10 +55,22 @@ class DesktopTests(unittest.TestCase):
             self.assertEqual(headers["Cache-Control"], "no-store")
         self.assertEqual(self.call('/../engine.py')[0], 404)
 
+    def test_only_batch_history_accepts_a_list_of_string_records(self):
+        batch = dict(action="share_many", confirm="share_many", items=[{"thread":"1"}, {"thread":"2"}])
+        with patch.object(self.engine, "history", return_value={"count": 2}) as history:
+            self.assertEqual(self.call("/api/history", batch)[2], {"count": 2})
+            for change in (dict(action="share"), dict(items=[["1"]]), dict(items=[{"key":1}]),
+                           dict(items=[{"key":{}}]), dict(another=[])):
+                self.assertEqual(self.call("/api/history", batch | change)[0], 400)
+            self.assertEqual(self.call("/api/chat", batch)[0], 400)
+            self.assertEqual(self.call("/api/history", batch, Origin="https://other.test")[0], 403)
+            history.assert_called_once_with(batch)
+
     def test_denies_other_origins_and_invalid_messages(self):
         for params in [{'cookie': ''}, {'Host': 'other.test'}, {'Origin': 'https://other.test'},
                        {'X-Conductor': '0'}]:
             self.assertEqual(self.call('/api/goals', {'text': 'unwanted'}, **params)[0], 403)
+            self.assertEqual(self.call('/api/steer', {'text': 'unwanted'}, **params)[0], 403)
             self.assertEqual(self.call('/api/history', {'action': 'list'}, **params)[0], 403)
             self.assertEqual(self.call('/api/messages', {'before': 'id'}, **params)[0], 403)
             self.assertEqual(self.call('/api/display', {'scale':'125', 'width':'440', 'height':'90'}, **params)[0], 403)
@@ -147,6 +159,45 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual({item["role"] for item in history}, {"user", "dot", "system"})
         self.assertEqual(self.call("/api/messages", {})[0], 400)
 
+    def test_historical_codex_context_is_excluded_before_paging(self):
+        with self.engine.tx():
+            self.engine._msg("dot", "same words", "goal")
+            self.engine._msg("dot", "same words", "chat")
+            for n in range(300):
+                self.engine._msg("user", str(n))
+                self.engine._msg("dot", "instructions for Codex", "goal")
+        latest = self.call("/api/state")[2]
+        self.assertEqual([m["text"] for m in latest["messages"]], [str(n) for n in range(300)])
+        self.assertTrue(latest["has_older"])
+        first = latest["messages"][0]["id"]
+        older = self.call("/api/messages", {"before": first})[2]
+        self.assertEqual([(m["kind"], m["text"]) for m in older["messages"]], [("chat", "same words")])
+        self.assertFalse(older["has_older"])
+        self.assertEqual(self.engine.db.execute("SELECT count(*) FROM messages WHERE kind='goal'").fetchone()[0], 301)
+
+    def test_slack_setup_is_loopback_authenticated_and_never_echoes_secrets(self):
+        from tests.test_online import Bridge
+        from tests.test_slack import LINK, TOKEN, TEAM, DM, ME, DOT
+        from conductor.slack import Destination
+        config = dict(action="connect", link=LINK, token=TOKEN, revision="bridge")
+        self.assertEqual(self.call("/api/slack", config)[0], 400)
+        e = Engine(self.path.with_suffix(".live"), mode="live", workspace=str(self.path.parent),
+                   bridge=Bridge(), delegation=True, runner=Mock(return_value="verified"))
+        self.srv.engine = e
+        self.addCleanup(e.close)
+        with patch.object(Destination, "verify", return_value=Destination(TEAM, DM, ME, DOT, TOKEN)) as verify, \
+                patch("conductor.slack._dpapi", return_value=b"protected"):
+            for headers in ({"cookie": ""}, {"X-Conductor": "0"}, {"Origin": "https://other.test"}):
+                self.assertEqual(self.call("/api/slack", config, **headers)[0], 403)
+            verify.assert_not_called()
+            self.assertEqual(self.call("/api/slack", config)[2], {"ok": True})
+            state = self.call("/api/state")[2]
+            self.assertTrue(state["remote"]["slack"]["active"])
+            self.assertNotIn(TOKEN, json.dumps(state))
+            self.assertEqual(self.call("/api/ask", dict(text="stale", permission="read",
+                                                       revision="initial"))[0], 400)
+            self.assertFalse(e.bridge.sent)
+
     def test_authenticated_unified_composer(self):
         from tests.test_online import Bridge
         data = dict(text="one message", permission="read", revision="initial")
@@ -176,6 +227,34 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(self.call('/api/cancel', result)[0], 200)
         self.assertEqual(self.call('/api/cancel', result)[0], 400)
         self.assertEqual(self.call('/api/state')[2]['tasks'][0]['status'], 'cancelled')
+
+    def test_local_hint_is_empty_and_authenticated(self):
+        self.engine.prepare_link = Mock()
+        for headers in ({"cookie": ""}, {"X-Conductor": "0"}, {"Origin": "https://other.test"}):
+            self.assertEqual(self.call("/api/prepare", {}, **headers)[0], 403)
+        self.assertNotEqual(self.call("/api/prepare", {"text": "draft"})[0], 200)
+        self.engine.prepare_link.assert_not_called()
+        self.assertEqual(self.call("/api/prepare", {})[0], 200)
+        self.engine.prepare_link.assert_called_once_with()
+        self.assertFalse(self.engine.state()["messages"])
+
+    def test_state_wait_releases_lock_and_wakes_all_windows_after_commit(self):
+        from concurrent.futures import ThreadPoolExecutor
+        state = self.call("/api/state")[2]
+        headers = {"X-Wait-Revision": str(state["state_revision"])}
+        self.assertEqual(self.call("/api/state", cookie="", **headers)[0], 403)
+        with ThreadPoolExecutor(2) as pool:
+            requests = [pool.submit(self.call, "/api/state", **headers) for _ in range(2)]
+            time.sleep(.08)
+            self.assertFalse(any(f.done() for f in requests))
+            with self.engine.tx():
+                self.engine._msg("dot", "arrival")
+            for request in requests:
+                latest = request.result(timeout=2)[2]
+                self.assertGreater(latest["state_revision"], state["state_revision"])
+                self.assertEqual(latest["messages"][-1]["text"], "arrival")
+        # A change in the gap between requests must not cost another timeout.
+        self.assertEqual(self.call("/api/state", **headers)[2]["state_revision"], latest["state_revision"])
 
     def test_profile_settings_are_local_and_stale_goals_are_rejected(self):
         e = Engine(self.path.with_suffix(".local"), mode="codex", workspace=str(self.path.parent),

@@ -19,6 +19,7 @@ from pathlib import Path
 
 from .history import THREAD_ID, channel, local_home, read_index
 from .profiles import EFFORTS, KEY_ENV, MODEL, Profile, validate_url
+from .steer_runtime import Unsupported, run_turn
 
 GOAL_TIMEOUT = 1800
 MAX_STREAM = 16 * 1024 * 1024
@@ -287,6 +288,9 @@ class _Events:
             event = json.loads(line)
         except (ValueError, RecursionError):
             raise RuntimeError("Codex 事件流无效，请检查 CLI 版本。") from None
+        self.accept(event)
+
+    def accept(self, event):
         if not isinstance(event, dict):
             raise RuntimeError("Codex 事件格式无效。")
         kind = event.get("type")
@@ -342,16 +346,18 @@ class _Events:
             elif tool in ("wait", "wait_agent"):
                 self.emit("delegate", "主 Agent 已结束本次等待，继续处理。")
 
-    def finish(self):
+    def finish(self, repo_only=False):
         if self.failed or not self.complete:
             raise RuntimeError(self.hint or "Codex 会话未正常完成，未确认交付。")
         if self.session and not self.thread:
             raise RuntimeError("无法确认 Codex 会话编号。")
         self.emit("work", f"CLI 记录到 {self.spawns} 次子代理启动，{self.commands} 次命令执行。")
+        if repo_only and (self.commands or not self.reads):
+            raise RuntimeError("未能核实专用仓库只读工具的调用。")
 
 
 def _process(argv, prompt, workspace, check, emit, *, profile=None, repo_only=False,
-             events=None, structured=True, session=None):
+             events=None, structured=True, session=None, control=None):
     """One CLI process, a bounded event stream and a separate final reply."""
     env = {k: v for k, v in os.environ.items() if k.upper() in CLI_ENV}
     events = events or _Events(emit, session)
@@ -369,14 +375,8 @@ def _process(argv, prompt, workspace, check, emit, *, profile=None, repo_only=Fa
                 env[KEY_ENV] = profile.key()
             except ValueError:
                 raise RuntimeError("无法读取 API Key，请在本机重新填写。") from None
-        schema = Path(tmp, "schema.json")
-        trace = Path(tmp, "events.jsonl")
-        reply = Path(tmp, "answer.json")
         command = list(argv)
-        if structured:
-            schema.write_text(json.dumps(_VERDICT), encoding="utf-8")
-            command.extend(["--output-schema", str(schema)])
-        command.extend(["--output-last-message", str(reply)])
+        cwd = tmp if repo_only else workspace
         if session:
             if "--ephemeral" in command:
                 command.remove("--ephemeral")
@@ -393,9 +393,29 @@ def _process(argv, prompt, workspace, check, emit, *, profile=None, repo_only=Fa
                 elif (not THREAD_ID.fullmatch(session.thread)
                       or not any((home / "sessions").glob(f"**/rollout-*-{session.thread}.jsonl"))):
                     raise RuntimeError("原 Codex 会话文件不存在，无法继续。未启动新会话。")
-                # Resume inherits these two choices. The CLI rejects fresh-thread flags.
-                command = [a for a in command if a not in ("--subagents", "--read-memories")]
-                command.extend(["resume", session.thread])
+        if control is not None and structured:
+            try:
+                data = run_turn(command, prompt, cwd, env, check, events, control,
+                                session.thread if session else "", _VERDICT, _kill_tree,
+                                MAX_STREAM, MAX_OUTPUT)
+            except Unsupported:
+                check()
+                emit("work", "当前 CLI 或配置无法安全启用运行中补充，沿用普通 Codex 执行。")
+            else:
+                check()
+                events.finish(repo_only)
+                return data
+        schema = Path(tmp, "schema.json")
+        trace = Path(tmp, "events.jsonl")
+        reply = Path(tmp, "answer.json")
+        if structured:
+            schema.write_text(json.dumps(_VERDICT), encoding="utf-8")
+            command.extend(["--output-schema", str(schema)])
+        command.extend(["--output-last-message", str(reply)])
+        if session and session.thread:
+            # Resume inherits these two choices. The CLI rejects fresh-thread flags.
+            command = [a for a in command if a not in ("--subagents", "--read-memories")]
+            command.extend(["resume", session.thread])
         command.append("-")
         stdin.write(prompt.encode("utf-8"))
         stdin.seek(0)
@@ -403,7 +423,7 @@ def _process(argv, prompt, workspace, check, emit, *, profile=None, repo_only=Fa
         # cancellation even while the model is silent or has written a partial line.
         with trace.open("wb") as stdout, trace.open("rb") as reader:
             try:
-                proc = subprocess.Popen(command, cwd=tmp if repo_only else workspace, env=env, stdin=stdin, stdout=stdout,
+                proc = subprocess.Popen(command, cwd=cwd, env=env, stdin=stdin, stdout=stdout,
                                         stderr=subprocess.DEVNULL, creationflags=NO_WINDOW,
                                         start_new_session=os.name != "nt")
             except OSError as exc:
@@ -433,9 +453,7 @@ def _process(argv, prompt, workspace, check, emit, *, profile=None, repo_only=Fa
         check()
         if proc.returncode:
             raise RuntimeError(events.hint or f"CLI 退出码 {proc.returncode}，请检查版本、登录、工具和模型权限。")
-        events.finish()
-        if repo_only and (events.commands or not events.reads):
-            raise RuntimeError("未能核实专用仓库只读工具的调用。")
+        events.finish(repo_only)
         if not reply.is_file():
             raise RuntimeError("Codex 缺少最终报告。")
         with reply.open("rb") as source:
@@ -500,7 +518,8 @@ def probe_profile(profile: Profile, mode: str, stop: threading.Event) -> dict:
 
 def run_goal(goal: str, emit: Callable[[str, str], None], cancel: threading.Event,
              *, mode: str = "demo", workspace: str | None = None, repo_only=False,
-             permission: str = "read", profile: Profile | None = None, session: Session | None = None) -> str:
+             permission: str = "read", profile: Profile | None = None, session: Session | None = None,
+             control=None) -> str:
     deadline = time.monotonic() + GOAL_TIMEOUT
 
     def check():
@@ -548,6 +567,6 @@ def run_goal(goal: str, emit: Callable[[str, str], None], cancel: threading.Even
                        "不要披露记忆原文、无关项目或凭证，不要直接改写记忆文件。")
             emit("plan", "已启用本机 Codex 记忆读写，符合条件的会话由 Codex 后台整理。")
     raw = _process(argv, _OWNER.format(access=access) + goal, workspace, check, emit,
-                   profile=profile, repo_only=repo_only, session=session)
+                   profile=profile, repo_only=repo_only, session=session, control=control)
     check()
     return _verdict(raw, emit)

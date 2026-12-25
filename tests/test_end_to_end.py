@@ -55,7 +55,7 @@ class BridgeEngineTest(unittest.TestCase):
         self.calls = []
         self.report = "验证报告" + "测" * 2100 + "不应分享的尾部"
 
-    def start(self, share=None, hold=None, failure=False):
+    def start(self, share=None, hold=None, failure=False, **options):
         def runner(goal, emit, cancel, **options):
             self.calls.append(goal)
             emit("review", "本地校验")
@@ -68,6 +68,7 @@ class BridgeEngineTest(unittest.TestCase):
         engine = Engine(
             self.db, mode="live", runner=runner, share_results=share,
             bridge=DotBridge(f"http://127.0.0.1:{self.srv.server_port}", "test-key"),
+            **options,
         )
         return engine
 
@@ -85,6 +86,17 @@ class BridgeEngineTest(unittest.TestCase):
     def expect_ack(self, *numbers):
         for seq in numbers:
             self.assertEqual(self.srv.acks.get(timeout=5), seq)
+
+    def test_notifications_drain_bursts_without_waiting_for_reconciliation(self):
+        engine = self.start(inbox_interval=30)
+        self.addCleanup(engine.close)
+        key = engine.submit("check")
+        request, _ = self.receive("chat", key)
+        self.deliver(*[("progress", request, str(i)) for i in range(18)],
+                     ("reply", request, "done"))
+        engine.wake.set()
+        self.expect_ack(*range(1, 20))
+        self.assertEqual(engine.state()["messages"][-1]["text"], "done")
 
     def test_chat_does_not_authorize_work_and_report_requires_dot_reply(self):
         engine = self.start()
@@ -120,6 +132,8 @@ class BridgeEngineTest(unittest.TestCase):
         self.assertEqual(state["tasks"][0]["status"], "done")
         self.assertEqual(state["tasks"][0]["result"], self.report)
         self.assertIn("报告已收到", [m["text"] for m in state["messages"]])
+        self.assertIn("这条回复只属于聊天", [m["text"] for m in state["messages"]])
+        self.assertNotIn("共享服务必须串行", [m["text"] for m in state["messages"]])
         self.assertEqual([m["text"] for m in state["messages"] if m["kind"] == "report"], ["报告已收到"])
         self.assertNotIn("重复的汇报", [m["text"] for m in state["messages"]])
 
@@ -186,7 +200,9 @@ class BridgeEngineTest(unittest.TestCase):
         self.expect_ack(1)
         state = reopened.state()
         self.assertEqual(state["tasks"][0]["status"], "done")
-        self.assertEqual([m["text"] for m in state["messages"]].count("已保存的背景"), 1)
+        self.assertNotIn("已保存的背景", [m["text"] for m in state["messages"]])
+        self.assertIn("已保存的背景", self.calls[0])
+        self.assertEqual(reopened.db.execute("SELECT count(*) FROM received WHERE id='e1'").fetchone()[0], 1)
         self.assertEqual(len(self.calls), 1)
         self.assertEqual(len(self.srv.sent), 1)
 
